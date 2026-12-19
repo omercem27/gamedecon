@@ -112,7 +112,7 @@ _COUNTER_KEYS = ("name", "box", "kind", "pattern", "format", "decimals", "suffix
                  "animation", "reset_screens", "boxes")
 _DIFFICULTY_KEYS = ("box", "default", "labels")
 _BOOSTER_KEYS = ("name", "type", "icon_box", "count_box", "count_pattern", "overlay_text",
-                 "overlay_box", "price", "design_purpose")
+                 "overlay_box", "price", "design_purpose", "screens")
 _PRICE_KEYS = ("counter", "amount")
 _BLOCKER_KEYS = ("name", "icon", "placement", "description", "match_threshold")
 _TUTORIAL_KEYS = ("screens", "box")
@@ -279,6 +279,9 @@ class BoosterRule:
     overlay_box: Optional[Box] = None
     price: Optional[BoosterPrice] = None
     design_purpose: str = ""
+    # The screens where the count is shown; None = learned from the recording. Small badges
+    # are not read on every frame, so learning can throw good readings away: declare them.
+    screens: Optional[List[str]] = None
 
     def counter_name(self) -> str:
         """The name under which this booster's count is read as a counter."""
@@ -289,7 +292,7 @@ class BoosterRule:
         if self.count_box is None and self.count_pattern is None:
             return None
         return CounterRule(name=self.counter_name(), kind="other", box=self.count_box,
-                           pattern=self.count_pattern, suffixes="")
+                           pattern=self.count_pattern, suffixes="", screens=self.screens)
 
 
 @dataclass
@@ -1120,7 +1123,9 @@ def _load_booster(section: _Section, rules: Rules, problems: _Problems) -> Boost
         overlay_text=section.patterns("overlay_text"),
         overlay_box=section.box("overlay_box"),
         design_purpose=section.text("design_purpose"),
+        screens=section.strings("screens") if section.has("screens") else None,
     )
+    _check_screen_names(booster.screens or [], "screens", rules, section)
     if booster.type and booster.type not in BOOSTER_TYPES:
         section.warn('the type "%s" is not one of %s; it is shown in the workbook as written.%s'
                      % (booster.type, ", ".join(BOOSTER_TYPES),

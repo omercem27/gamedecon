@@ -226,7 +226,9 @@ def _number_kind(series: List[Tuple[int, float]], pattern: str) -> str:
         return "count"
     downs = [gap for gap, delta in changes if delta == -1]
     ticking = [gap for gap in downs if TIMER_TICK_MS[0] <= gap <= TIMER_TICK_MS[1]]
-    if ":" in pattern or len(ticking) >= max(3, len(changes) // 2):
+    # A clock has digits on both sides of the colon ("1:30"); a label such as "Score: 120" is
+    # not a timer.
+    if "#:#" in pattern or len(ticking) >= max(3, len(changes) // 2):
         return "timer"
     steps = [delta for _, delta in changes]
     rising = sum(1 for step in steps if 0 < step <= LEVEL_MAX_STEP)
@@ -271,7 +273,7 @@ def discover(scan: ScanData, max_groups: int = MAX_TEXT_GROUPS) -> Discovery:
             group.kind = "hud"
         elif _moves(collector.boxes[key]):
             group.kind = "moving"
-        elif key.strip().lower() in DIFFICULTY_WORDS:
+        elif _is_difficulty(key):
             group.kind = "difficulty"
         groups.append(group)
     groups.sort(key=lambda group: -group.seconds)
@@ -292,6 +294,14 @@ def _overlaps(first: Sequence[float], second: Sequence[float]) -> bool:
     smaller = min((first[2] - first[0]) * (first[3] - first[1]),
                   (second[2] - second[0]) * (second[3] - second[1]))
     return width * height > 0.5 * smaller
+
+
+def _is_difficulty(text: str) -> bool:
+    """True for a difficulty banner: "HARD", "Super Hard!", "Hard Level!"."""
+    words = re.sub(r"[^a-z ]", "", _folded(text)).split()
+    if words and words[-1] == "level":
+        words = words[:-1]
+    return " ".join(words) in DIFFICULTY_WORDS
 
 
 def _moves(boxes: Sequence[Tuple[float, float, float, float]]) -> bool:
@@ -428,7 +438,9 @@ def draft_rules(found: Discovery, game: str = "") -> Dict[str, object]:
         rule: Dict[str, object] = {"name": candidate.name,
                                    "text": [_pattern_for(text) for text in candidate.texts[:3]],
                                    "box": candidate.box}
-        if candidate.role_hint in ("menu", "shop"):
+        if candidate.role_hint in ("menu", "shop") and not candidate.shows_level_label:
+            # Not when the level number is shown on this very screen (a "Level 12" button on
+            # the home screen): the screen would then never match.
             rule["only_without_level"] = True
         screens.append(rule)
         if candidate.role_hint:

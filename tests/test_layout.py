@@ -95,3 +95,21 @@ class LayoutTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class UnsureBoardTest(unittest.TestCase):
+    def test_an_unsure_board_gives_no_numbers(self):
+        # B04: a board read without confidence ("1x1, 1 colour" for an 8x11 board) must leave
+        # the board columns empty, not fill them with wrong numbers.
+        from gamedecon.features import metric_value
+        from gamedecon.model import Attempt, BoardLayout
+        ref = FrameRef(video="v1", ms=0, session_ms=0, file="v1_00000000.jpg")
+        attempt = Attempt(index=1, level=1, level_source="label", try_number=1, start=ref,
+                          end=ref, play_ms=1000, total_ms=1000, segments=1, result="win")
+        attempt.layout = BoardLayout(frame=ref, rows=1, cols=1, cells=[["red"]],
+                                     color_counts={"red": 1}, blocker_counts={},
+                                     object_count=1, empty_cells=0)
+        self.assertEqual(metric_value("board_size", attempt, [attempt]), "1x1")
+        attempt.layout.flag("the grid could not be found", "low")
+        for source in ("board_size", "color_count", "empty_cells", "blocker_count"):
+            self.assertIsNone(metric_value(source, attempt, [attempt]), source)

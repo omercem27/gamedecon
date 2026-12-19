@@ -68,6 +68,15 @@ class CounterTest(unittest.TestCase):
         statuses = [read_one(frame, rule, rules.min_conf).status for frame in scan.frames[::4]]
         self.assertEqual(statuses, ["ok", "unparsed", "missing"])
 
+    def test_a_digit_misread_during_a_count_up_is_removed(self):
+        # B01: a sparkle passes over the first digit while the reward counts up.
+        steps = [(2, ["PLAY", coins(2744)])]
+        steps += [(0.25, ["PLAY", coins(value)]) for value in (2745, 2750, 2753, 3758)]
+        steps += [(2, ["PLAY", coins(2760)])]
+        scan, rules, _ = timeline_of(steps)
+        changes = counter_changes(read_counters(scan.frames, rules), scan.frames, rules)["coins"]
+        self.assertEqual([(c.before, c.after) for c in changes], [(2744, 2760)])
+
     def test_a_misread_held_for_two_frames_is_removed(self):
         # GD-08: gems 100, "10" for two frames, 100 again.
         scan, rules, _ = timeline_of([(2, ["PLAY", coins(100)]), (0.5, ["PLAY", coins(10)]),
@@ -171,6 +180,52 @@ class EconomyTest(unittest.TestCase):
             (50, "level_reward", 1, 1), (-500, "purchase", None, None),
             (-200, "continue", 2, 2), (-100, "booster:Bomb", 2, 2)])
         self.assertEqual([use.name for use in timeline.attempts[1].boosters_used], ["Bomb"])
+
+    def test_moves_at_the_start_and_on_the_result_screen(self):
+        # B03: a "moves" counter had no start or end; the last move shows on the result.
+        counters = [dict(counter) for counter in RULES_CONFIG["counters"]]
+        counters.append({"name": "moves", "kind": "moves", "box": [0.0, 0.4, 1.0, 0.55],
+                         "pattern": "^Moves ({number})$", "screens": ["play"]})
+        steps = [(1, ["Level 1", "Moves %d" % moves]) for moves in (20, 15, 10, 7)]
+        steps += [(2, ["LEVEL COMPLETE!", "Moves 6"])]
+        _, _, timeline, _, _, _ = analyse(steps, rules=make_rules(counters=counters))
+        attempt = timeline.attempts[0]
+        self.assertEqual((attempt.counters_start["moves"], attempt.counters_end["moves"]), (20, 6))
+
+    def test_a_booster_badge_read_on_few_frames_is_kept_when_its_screens_are_given(self):
+        # B07: a small badge read on 1 frame in 5 was thrown away as "not shown here".
+        from gamedecon.counters import read_counters as read_all
+        boosters = [dict(booster) for booster in RULES_CONFIG["boosters"]]
+        steps = []
+        for _ in range(4):
+            steps += [(0.25, ["Level 1", "x3"]), (1, ["Level 1"])]
+        for screens, expected in ((None, set()), (["play"], {3})):
+            if screens:
+                boosters[0]["screens"] = screens
+            scan, rules, _ = timeline_of(steps, rules=make_rules(boosters=boosters))
+            series = read_all(scan.frames, rules)["booster:Hammer"]
+            self.assertEqual({r.value for r in series if r.status == "ok"}, expected)
+
+    def test_a_continue_paid_where_only_the_offer_shows_the_balance(self):
+        # B02: the balance shows on the offer only, and next after the level.
+        _, rules, timeline, readings, _, events = analyse([
+            (2, ["PLAY", coins(2905)]), (5, ["Level 1"]), (2, ["CONTINUE?", coins(2905)]),
+            (30, ["Level 1"]), (2, ["LEVEL COMPLETE!"]), (2, ["PLAY", coins(2005)])])
+        self.assertEqual(labels(events), [(-900, "continue", 1, 1)])
+        totals = currency_totals(events, readings, timeline, rules)
+        self.assertEqual(totals[0].typical_continue_price, 900)
+
+    def test_a_reward_added_on_the_next_menu_is_the_level_reward(self):
+        # B08: the win screen shows no balance; the coins fly in on the menu after it.
+        _, _, _, _, _, events = analyse([
+            (2, ["PLAY", coins(2722)]), (5, ["Level 1"]), (2, ["LEVEL COMPLETE!"]),
+            (1, ["PLAY", coins(2722)]), (2, ["PLAY", coins(2744)])])
+        self.assertEqual(labels(events), [(22, "level_reward", 1, 1)])
+        # Later than 10 s, with the counter hidden in between: still that level's reward.
+        _, _, _, _, _, events = analyse([
+            (2, ["PLAY", coins(2722)]), (5, ["Level 1"]), (2, ["LEVEL COMPLETE!"]),
+            (15, ["SHOP"]), (2, ["PLAY", coins(2744)])])
+        self.assertEqual(labels(events), [(22, "level_reward", 1, 1)])
 
     def test_a_change_while_hidden_is_less_certain(self):
         _, _, _, _, _, events = analyse([

@@ -6,8 +6,9 @@ text, the number in it, and a status that says why there is no number when there
 series is cleaned, on times and never on line counts:
 
 * A spike is a value held for at most `spike_max_ms` (default two sampling steps, at most
-  one second) whose neighbours on both sides agree, or that lies far outside both
-  neighbours ("4520" between 171 and 432): OCR noise. Only spikes are removed; there is no median filter, because a median moves a
+  one second) that leaves the range of its neighbours by more than twice the step between
+  them (100, 10, 100; or 2753, 3758, 2760 while a balance counts up), or that lies far
+  outside both neighbours ("4520" between 171 and 432): OCR noise. Only spikes are removed; there is no median filter, because a median moves a
   real change one line early and the evidence frame would then show the old value.
 * For currencies, a count-up or count-down animation (changes in one direction less than
   `settle_ms` apart) becomes one change; the readings in between are marked "animating".
@@ -180,6 +181,15 @@ def _far_outside(value: float, before: float, after: float) -> bool:
     return value > OUTLIER_FACTOR * high or (low > 0 and value * OUTLIER_FACTOR < low)
 
 
+def _jumps_out(value: float, before: float, after: float) -> bool:
+    """True for a value that leaves the range of its neighbours by more than twice the step
+    between them: the same value on both sides (100, 10, 100), or one digit misread while a
+    balance counts up (2753, 3758, 2760). A real quick change stays near its neighbours."""
+    low, high = min(before, after), max(before, after)
+    distance = low - value if value < low else value - high if value > high else 0
+    return distance > 2 * (high - low)
+
+
 def remove_spikes(holds: List[_Hold], spike_max_ms: int) -> List[_Hold]:
     """Drop holds that are short, lone deviations: OCR noise, not a real change."""
     kept: List[_Hold] = []
@@ -188,7 +198,7 @@ def remove_spikes(holds: List[_Hold], spike_max_ms: int) -> List[_Hold]:
         after = holds[number + 1] if number + 1 < len(holds) else None
         is_spike = (before is not None and after is not None
                     and hold.duration_ms <= spike_max_ms
-                    and (before.value == after.value
+                    and (_jumps_out(hold.value, before.value, after.value)
                          or _far_outside(hold.value, before.value, after.value)))
         if is_spike:
             for reading in hold.readings:

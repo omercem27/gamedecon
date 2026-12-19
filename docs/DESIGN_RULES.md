@@ -108,8 +108,9 @@ truth file agree on them. Every timeline rule (T1-T8) has a unit test in
   written and then on the repaired token; a repaired level caps the attempt at medium.
 - **Counter cleaning (`counters.py`).** Works on times, per stretch of visibility. A spike is a
   value held for at most `spike_max_ms` (default two sampling steps, at most one second, at
-  least one step) whose neighbours on both sides are equal, or that is more than five times
-  above both neighbours or below both; only spikes are removed (`spike_removed`). No median filter (it moves a real
+  least one step) that leaves the range of its neighbours by more than twice the step between them
+  (equal neighbours, or a digit misread while a balance counts up), or that is more than five
+  times above both neighbours or below both; only spikes are removed (`spike_removed`). No median filter (it moves a real
   change one line early). Count-up/down animations apply to kind `currency` only: consecutive
   changes in one direction with less than `settle_ms` (default 750) between them form one
   event. By default only rises are merged (`"animation": "up"`): games count rewards up but
@@ -130,12 +131,15 @@ truth file agree on them. Every timeline rule (T1-T8) has a unit test in
   2. a drop equal to the price of exactly one booster that has a use within `settle_ms`, or (no
      use seen) on a play or overlay screen equal to the price of exactly one booster ->
      `booster:<name>`;
-  3. a drop whose frame is on a continue screen, or within `settle_ms` after one ->  `continue`;
+  3. a drop whose frame is on a continue screen, or within `settle_ms` after one, or whose
+     previous reading was on a continue offer with no shop in between ->  `continue` (attributed
+     to the attempt of the offer);
   4. a drop on a shop screen -> `purchase`;
   5. any other drop inside an attempt -> `in_level_spend`;
   6. a rise on an ad screen, or with an ad run between `previous` and `frame` -> `ad_reward`;
   7. a rise that starts on a win screen, or first shows after one with the counter hidden in
-     between -> `level_reward`;
+     between, or comes within 10 s after a win with no play since (the reward added on the next
+     menu) -> `level_reward` (attributed to the won attempt);
   8. otherwise `gain` or `spend`.
   Confidence is high only when `hidden_ms` is at most two sampling steps; otherwise medium with
   "the counter was not visible for N s before this change; several changes may be combined",

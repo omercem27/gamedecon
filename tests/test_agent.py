@@ -231,3 +231,35 @@ class DiscoverEdgeTest(unittest.TestCase):
         ads = [candidate for candidate in found.screens if "Remove Ads" in candidate.texts]
         self.assertEqual(len(ads), 1)
         self.assertFalse(any("Rernove Ads" == candidate.texts[0] for candidate in found.screens))
+
+
+class DiscoverDraftTest(unittest.TestCase):
+    """B09-B11: discover on a match-3 recording."""
+
+    def scan(self):
+        steps = []
+        for level in range(11, 16):
+            # The home screen shows the next level on its button; the level label is not shown
+            # during play.
+            steps += [(2, ["PLAY", "Level %d" % level])]
+            steps += [(1, ["Team Score: %d" % (66000 + 37 * level)])]
+            steps += [(0.5, ["Super Hard!" if level % 2 else "Hard Level!"])]
+            steps += [(6, ["Moves %d" % level]), (2, ["LEVEL COMPLETE!"])]
+        return load_script(steps)
+
+    def test_a_label_with_a_colon_is_not_a_timer(self):
+        found = discover(self.scan())
+        self.assertEqual([field_.kind for field_ in found.numbers if "Score" in field_.pattern],
+                         ["currency"])
+        self.assertNotIn("play", [screen["name"] for screen in draft_rules(found)["screens"]])
+
+    def test_a_menu_that_shows_the_level_number_is_not_limited_to_frames_without_it(self):
+        draft = draft_rules(discover(self.scan()))
+        home = [screen for screen in draft["screens"] if screen["name"] == "home"]
+        self.assertEqual(len(home), 1)
+        self.assertNotIn("only_without_level", home[0])
+
+    def test_difficulty_banners_with_extra_words_are_found(self):
+        found = discover(self.scan())
+        banners = sorted(group.pattern for group in found.texts if group.kind == "difficulty")
+        self.assertEqual(banners, ["Hard Level!", "Super Hard!"])

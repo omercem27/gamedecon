@@ -15,7 +15,9 @@ underscore are comments.
   `play_screens`. Roles are how GameDecon knows what a screen means.
 - **`counters`**: numbers to follow. Each counter has these keys:
   - `name`, and `kind`: `currency` (its changes become the economy), `timer`, `moves` or
-    `other`.
+    `other`. For `moves` and `other`, `counter_start:NAME` is the first value in play and
+    `counter_end:NAME` the last one; for `moves` the result screen is read too, where the
+    last move often shows first.
   - `box` (where the number is) and/or `pattern` (the text around it, with `{number}` where
     the number is, for example `"^({number})\\s*/\\s*10$"` for "7 / 10"). A text in the box
     that does not match the pattern at all is taken as something else passing through the
@@ -48,7 +50,9 @@ underscore are comments.
   `default` (Normal unless set) is written when no banner is shown; `"default": ""` leaves
   the cell empty instead.
 - **`boosters`**: each booster's icon box, count box and count pattern, the text shown when it
-  is used (`overlay_text`), and its price if it costs coins.
+  is used (`overlay_text`), and its price if it costs coins. `screens` lists where the count
+  is shown; set it for small badges, which are not read on every frame (without it GameDecon
+  learns the screens and may throw good readings away).
 - **`blockers`**: each blocker's name and icon (one board cell, cut with `gamedecon frame
   --board-cell`), placement and description.
 - **`tutorial`**: which screens are tutorial popups and where their text is; a popup that

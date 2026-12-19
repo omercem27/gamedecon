@@ -15,13 +15,14 @@ from collections import OrderedDict
 from typing import Dict, List, Optional, Sequence, Tuple
 
 from .classify import texts_in_box, usable_texts
-from .counters import VALUE_STATUSES, counter_changes
+from .counters import VALUE_STATUSES, counter_changes, read_one
 from .data import timecode
 from .model import (Attempt, BoardRequest, BoosterUse, CounterEvent, CounterReading,
                     CoverageItem, FeatureFacts, Frame, FrameRef, LevelRow, MetricColumn,
                     OverviewRow, Popup, ScreenRun, Timeline)
 from .rules import BOOSTER_COUNTER_PREFIX, BoosterRule, Rules
 
+LAST_MOVES_ON_RESULT = 3         # the result screen may show at most this many moves fewer
 TIMER_START_WINDOW_MS = 2000     # timer_start: the highest reading in the first 2 s of play
 LAYOUT_SETTLE_TRIES = 6          # start layout: first play line whose board holds still
 POPUP_DRAFT_PREFIX = "Draft from the in-game popup: "
@@ -101,15 +102,41 @@ def find_timer(attempt: Attempt, plays: Sequence[Frame], series: Sequence[Counte
 
 
 def find_counters(attempt: Attempt, window: Sequence[Frame],
-                  readings: Dict[str, List[CounterReading]], rules: Rules) -> None:
-    """Currency balances at the start and at the end of the attempt's window."""
+                  readings: Dict[str, List[CounterReading]], rules: Rules,
+                  plays: Sequence[Frame] = ()) -> None:
+    """Every counter but the timer at the start and at the end of the attempt.
+
+    Currencies: the first and last balance of the attempt's window. Moves and other counts:
+    the first value on a play frame, and the value on the result screen, where the last move
+    usually shows first; without a result reading, the last value on a play frame."""
     for rule in rules.counters:
-        if rule.kind != "currency" or rule.name not in readings:
+        if rule.kind == "timer" or rule.name not in readings:
             continue
         by_frame = _reading_by_frame(readings[rule.name])
-        values = [by_frame[_key(frame)] for frame in window
-                  if _key(frame) in by_frame and by_frame[_key(frame)].value is not None
-                  and by_frame[_key(frame)].status in VALUE_STATUSES]
+
+        def usable(frames: Sequence[Frame]) -> List[CounterReading]:
+            return [by_frame[_key(frame)] for frame in frames
+                    if _key(frame) in by_frame and by_frame[_key(frame)].value is not None
+                    and by_frame[_key(frame)].status in VALUE_STATUSES]
+
+        if rule.kind == "currency":
+            values = usable(window)
+        else:
+            values = usable(plays)
+            if values and rule.kind == "moves" and attempt.result_frame is not None:
+                # The last move often shows only on the result screen, where the counter may
+                # be declared or learned as not shown. Read it there directly, and take it only
+                # if it is the last value or a few moves below it (other numbers share the box
+                # on result screens).
+                last = values[-1].value
+                for frame in window:
+                    if frame.session_ms < attempt.result_frame.session_ms:
+                        continue
+                    direct = read_one(frame, rule, rules.min_conf)
+                    if direct.value is not None and direct.status in VALUE_STATUSES:
+                        if 0 <= last - direct.value <= LAST_MOVES_ON_RESULT:
+                            values.append(direct)
+                        break
         if values:
             attempt.counters_start[rule.name] = values[0].value
             attempt.counters_end[rule.name] = values[-1].value
@@ -267,7 +294,7 @@ def fill_attempts(timeline: Timeline, frames: Sequence[Frame],
             attempt.evidence["difficulty"] = banner
         if timer:
             find_timer(attempt, plays, readings.get(timer, []))
-        find_counters(attempt, window, readings, rules)
+        find_counters(attempt, window, readings, rules, plays)
         start, end = _window(attempt)
         attempt.boosters_used = [use for use in uses if start <= use.frame.session_ms <= end]
         attempt.boosters_unreadable = unreadable_boosters(plays, readings, rules)
@@ -357,7 +384,9 @@ def metric_value(source: str, final: Attempt, attempts: Sequence[Attempt]) -> ob
         if source.startswith("counter_end"):
             return end
         return None if start is None or end is None else end - start
-    if layout is None or not layout.rows:
+    if layout is None or not layout.rows or layout.confidence == "low":
+        # A board read without confidence gives no numbers: an empty cell says "not known",
+        # a number would look like a fact (B04: "1x1, 1 colour" for an 8x11 board).
         return None
     board = {
         "board_size": "%dx%d" % (layout.cols, layout.rows), "rows": layout.rows,

@@ -86,14 +86,58 @@ def _booster_for_price(change: Change, uses: Sequence[BoosterUse], context: _Con
 
 
 def _after_continue(change: Change, context: _Context) -> bool:
-    """True when a drop shows on a continue screen or within settle_ms after one."""
+    """True when a drop shows on a continue screen or within settle_ms after one, or when the
+    balance was last seen on a continue offer and no shop came in between (the balance often
+    shows only on the offer, and next only after the level)."""
     if context.role_of(change.first) == "continue":
+        return True
+    if context.role_of(change.previous) == "continue" and not any(
+            run.role == "shop" for run in context.runs_between(change.previous, change.first)):
         return True
     moment = change.first.frame.session_ms
     for run in context.runs:
         if run.role == "continue" and 0 <= moment - run.end.session_ms <= context.rules.settle_ms:
             return True
     return False
+
+
+# A rise this soon after a win screen, with no play in between, is that level's reward: many
+# games add it on the next menu, after the win screen has gone.
+REWARD_AFTER_WIN_MS = 10000
+
+
+def _attempt_of_win(run: Optional[ScreenRun], context: _Context) -> Optional[Attempt]:
+    """The won attempt a win run belongs to: the last win at or before it (a game may show
+    several win screens in a row: a banner, a bonus, a reward summary)."""
+    if run is None:
+        return None
+    found = None
+    for attempt in context.attempts:
+        if attempt.result == "win" and attempt.result_frame is not None and \
+                attempt.result_frame.session_ms <= run.end.session_ms:
+            found = attempt
+    return found
+
+
+def _last_win(change: Change, context: _Context) -> Optional[ScreenRun]:
+    """The last win run before a rise, with no play since: the level the reward is for."""
+    moment = change.first.frame.session_ms
+    last = None
+    for run in context.runs:
+        if run.end.session_ms > moment:
+            break
+        if run.role in ("win", "fail", "play"):
+            last = run
+    return last if last is not None and last.role == "win" else None
+
+
+def _win_before(change: Change, context: _Context) -> Optional[ScreenRun]:
+    """The win run a rise follows within REWARD_AFTER_WIN_MS, with no play since."""
+    last = _last_win(change, context)
+    if last is not None and change.first.frame.session_ms - last.end.session_ms <= \
+            REWARD_AFTER_WIN_MS:
+        return last
+    return None
 
 
 # Changes that are neither earned nor spent: a jump between two recording files, and a
@@ -130,6 +174,8 @@ def label_change(change: Change, uses: Sequence[BoosterUse], context: _Context) 
         return "ad_reward"
     if role == "win" or (any(run.role == "win" for run in between)
                          and context.role_of(change.previous) != "win"):
+        return "level_reward"
+    if _win_before(change, context) is not None:
         return "level_reward"
     return "gain"
 
@@ -169,6 +215,11 @@ def build_events(readings: Dict[str, List[CounterReading]], frames: Sequence[Fra
             label = label_change(change, booster_uses, context)
             if label == "between_recordings":
                 attempt = None
+            elif attempt is None and label == "continue":
+                # Paid on the offer, seen only later: it belongs to the attempt of the offer.
+                attempt = context.attempt_at(change.previous.frame.session_ms)
+            elif attempt is None and label == "level_reward":
+                attempt = _attempt_of_win(_last_win(change, context), context)
             event = CounterEvent(
                 counter=name, frame=change.first.frame, settled=change.settled.frame,
                 delta=change.after - change.before, before=change.before, after=change.after,
