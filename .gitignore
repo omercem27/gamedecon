@@ -1,0 +1,13 @@
+bin/
+demo/
+gamedecon-out/
+__pycache__/
+*.pyc
+.DS_Store
+*.mp4
+*.mov
+out/
+my-games/
+recordings/
+gamedecon-out*/
+*.xlsx

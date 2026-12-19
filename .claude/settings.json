@@ -1,0 +1,24 @@
+{
+  "permissions": {
+    "deny": [
+      "Edit(gamedecon/**)",
+      "Edit(/gamedecon/**)",
+      "Edit(swift/**)",
+      "Edit(/swift/**)",
+      "Edit(tests/**)",
+      "Edit(/tests/**)",
+      "Edit(tools/**)",
+      "Edit(/tools/**)",
+      "Edit(examples/**)",
+      "Edit(/examples/**)",
+      "Edit(docs/**)",
+      "Edit(/docs/**)",
+      "Edit(.claude/**)",
+      "Edit(/.claude/**)",
+      "Edit(Makefile)",
+      "Edit(/Makefile)",
+      "Edit(README.md)",
+      "Edit(/README.md)"
+    ]
+  }
+}

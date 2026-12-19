@@ -1,0 +1,226 @@
+"""The economy: every change of a currency, what it most likely was, and the totals.
+
+Labels come from the screen roles of the rules (never from screen names), so the same code
+works for any game: a rise on a win screen is a level reward, a drop in the shop a purchase,
+a drop on a continue offer a continue, a drop that matches a booster's price a booster. The
+rules are listed, in order, in docs/DESIGN_RULES.md ("Economy events"); the first
+one that matches wins.
+"""
+import statistics
+from typing import Dict, List, Optional, Sequence
+
+from .counters import Change, counter_changes
+from .model import (Attempt, BoosterUse, CounterEvent, CounterReading, CurrencyTotals, Frame,
+                    ScreenRun, Timeline, VideoInfo)
+from .rules import Rules
+
+# How many sampling steps a counter may be out of view before a change is less certain: a
+# change seen right after a short absence is still exactly placed.
+HIDDEN_STEPS_ALLOWED = 2
+MS_PER_MINUTE = 60000.0
+
+
+def _frame_key(video: str, ms: int) -> str:
+    return "%s@%d" % (video, ms)
+
+
+class _Context:
+    """Lookups the labelling rules need: screens of frames, runs, attempts and videos."""
+
+    def __init__(self, frames: Sequence[Frame], timeline: Timeline, videos: Sequence[VideoInfo],
+                 rules: Rules) -> None:
+        self.frames = {_frame_key(frame.video, frame.ms): frame for frame in frames}
+        self.runs = timeline.runs
+        self.attempts = timeline.attempts
+        self.videos = {video.name: video for video in videos}
+        self.rules = rules
+
+    def screen_of(self, reading: CounterReading) -> str:
+        return self.frames[_frame_key(reading.frame.video, reading.frame.ms)].screen
+
+    def role_of(self, reading: CounterReading) -> str:
+        return self.rules.role_of(self.screen_of(reading))
+
+    def line_ms(self, reading: CounterReading) -> int:
+        return self.frames[_frame_key(reading.frame.video, reading.frame.ms)].duration_ms
+
+    def runs_between(self, first: CounterReading, second: CounterReading) -> List[ScreenRun]:
+        """Runs that lie strictly between two moments."""
+        return [run for run in self.runs
+                if run.start.session_ms > first.frame.session_ms
+                and run.end.session_ms < second.frame.session_ms]
+
+    def attempt_at(self, session_ms: int) -> Optional[Attempt]:
+        """The attempt whose window (window_start to the end of its result) holds a moment."""
+        for attempt in self.attempts:
+            start = (attempt.window_start or attempt.start).session_ms
+            last = attempt.result_end or attempt.end
+            if start <= session_ms <= last.session_ms:
+                return attempt
+        return None
+
+    def contiguous(self, first: CounterReading, second: CounterReading) -> bool:
+        """False when a change spans a file boundary with a long or unknown pause."""
+        if first.frame.video == second.frame.video:
+            return True
+        gap = self.videos[second.frame.video].gap_before_ms
+        return gap is not None and gap <= self.rules.max_gap_ms
+
+
+# --- Labels -------------------------------------------------------------------------------
+
+def _booster_for_price(change: Change, uses: Sequence[BoosterUse], context: _Context,
+                       role: str) -> str:
+    """The booster whose price this drop is, or "" (rule 2 of the economy rules)."""
+    priced = [booster for booster in context.rules.boosters
+              if booster.price is not None and booster.price.counter == change.counter
+              and abs(booster.price.amount - (change.before - change.after)) < 1e-9]
+    if len(priced) != 1:
+        return ""
+    name = priced[0].name
+    near = [use for use in uses if use.name == name
+            and abs(use.frame.session_ms - change.first.frame.session_ms) <= context.rules.settle_ms]
+    if near or role in ("play", "overlay"):
+        return name
+    return ""
+
+
+def _after_continue(change: Change, context: _Context) -> bool:
+    """True when a drop shows on a continue screen or within settle_ms after one."""
+    if context.role_of(change.first) == "continue":
+        return True
+    moment = change.first.frame.session_ms
+    for run in context.runs:
+        if run.role == "continue" and 0 <= moment - run.end.session_ms <= context.rules.settle_ms:
+            return True
+    return False
+
+
+# Changes that are neither earned nor spent: a jump between two recording files, and a
+# reset (prestige) that takes the currency away without buying anything.
+NOT_EARNED_OR_SPENT = ("between_recordings", "reset")
+
+def label_change(change: Change, uses: Sequence[BoosterUse], context: _Context) -> str:
+    """The label of one change, by the first matching economy rule (docs/DESIGN_RULES.md)."""
+    role = context.role_of(change.first)
+    between = context.runs_between(change.previous, change.first)
+    inside = context.attempt_at(change.first.frame.session_ms) is not None
+    drop = change.after < change.before
+    if not context.contiguous(change.previous, change.first):
+        return "between_recordings"
+    if drop:
+        resets = context.rules.reset_screens
+        if resets and (context.screen_of(change.first) in resets
+                       or any(run.screen in resets for run in between)):
+            return "reset"
+        booster = _booster_for_price(change, uses, context, role)
+        if booster:
+            return "booster:" + booster
+        if _after_continue(change, context):
+            return "continue"
+        if role == "shop":
+            return "purchase"
+        if inside:
+            return "in_level_spend"
+        return "spend"
+    if role == "ad" or any(run.role == "ad" for run in between):
+        return "ad_reward"
+    if role == "win" or (any(run.role == "win" for run in between)
+                         and context.role_of(change.previous) != "win"):
+        return "level_reward"
+    return "gain"
+
+
+def _judge(event: CounterEvent, change: Change, context: _Context) -> None:
+    """How sure the event is: hidden time, screens in between, rounded balances."""
+    step = context.line_ms(change.previous)
+    hidden = change.first.frame.session_ms - change.previous.frame.session_ms - step
+    event.hidden_ms = max(0, hidden)
+    if event.hidden_ms > HIDDEN_STEPS_ALLOWED * max(step, 1):
+        roles = {run.role for run in context.runs_between(change.previous, change.first)}
+        event.flag("the counter was not visible for %.1f s before this change; several changes "
+                   "may be combined" % (event.hidden_ms / 1000.0),
+                   "low" if len(roles) > 1 else "medium")
+    if change.resolution > 1:
+        event.flag("balance shown rounded to the nearest %g" % change.resolution, "low")
+    if event.label == "between_recordings":
+        event.flag("the change happened between two recording files", "low")
+
+
+def build_events(readings: Dict[str, List[CounterReading]], frames: Sequence[Frame],
+                 timeline: Timeline, videos: Sequence[VideoInfo], booster_uses: Sequence[BoosterUse],
+                 rules: Rules) -> List[CounterEvent]:
+    """Every change of every currency counter, labelled and attributed to its attempt."""
+    context = _Context(frames, timeline, videos, rules)
+    currencies = [rule.name for rule in rules.counters if rule.kind == "currency"]
+    changes = counter_changes({name: readings[name] for name in currencies if name in readings},
+                              frames, rules)
+    events: List[CounterEvent] = []
+    for name in currencies:
+        for change in changes.get(name, []):
+            attempt = context.attempt_at(change.first.frame.session_ms)
+            label = label_change(change, booster_uses, context)
+            if label == "between_recordings":
+                attempt = None
+            event = CounterEvent(
+                counter=name, frame=change.first.frame, settled=change.settled.frame,
+                delta=change.after - change.before, before=change.before, after=change.after,
+                screen=context.screen_of(change.first), level=attempt.level if attempt else None,
+                attempt_index=attempt.index if attempt else None, label=label,
+                previous=change.previous.frame)
+            _judge(event, change, context)
+            events.append(event)
+    events.sort(key=lambda event: event.frame.session_ms)
+    return events
+
+
+# --- Totals -------------------------------------------------------------------------------
+
+def _first_and_last(series: Sequence[CounterReading]) -> List[Optional[float]]:
+    values = [reading.value for reading in series
+              if reading.value is not None and reading.status in ("ok", "repaired")]
+    return [values[0], values[-1]] if values else [None, None]
+
+
+def _per_minute(amount: float, play_ms: int) -> Optional[float]:
+    return round(amount / (play_ms / MS_PER_MINUTE), 1) if play_ms > 0 else None
+
+
+def currency_totals(events: Sequence[CounterEvent], readings: Dict[str, List[CounterReading]],
+                    timeline: Timeline, rules: Rules) -> List[CurrencyTotals]:
+    """The brief's economy numbers per currency: earned, spent, per level, per fail, per
+    continue and per minute of play. Changes between recording files count in no total."""
+    play_ms = sum(attempt.play_ms for attempt in timeline.attempts)
+    failed = {attempt.index for attempt in timeline.attempts if attempt.result == "fail"}
+    totals = []
+    for rule in rules.counters:
+        if rule.kind != "currency":
+            continue
+        mine = [event for event in events
+                if event.counter == rule.name and event.label not in NOT_EARNED_OR_SPENT]
+        earned_by_level: Dict[str, float] = {}
+        earned_by_label: Dict[str, float] = {}
+        spent_by_label: Dict[str, float] = {}
+        for event in mine:
+            if event.delta > 0:
+                earned_by_label[event.label] = earned_by_label.get(event.label, 0) + event.delta
+                if event.level is not None:
+                    key = str(event.level)
+                    earned_by_level[key] = earned_by_level.get(key, 0) + event.delta
+            else:
+                spent_by_label[event.label] = spent_by_label.get(event.label, 0) - event.delta
+        earned = sum(earned_by_label.values())
+        spent = sum(spent_by_label.values())
+        spent_in_fails = sum(-event.delta for event in mine
+                             if event.delta < 0 and event.attempt_index in failed)
+        continues = [-event.delta for event in mine if event.label == "continue"]
+        start, end = _first_and_last(readings.get(rule.name, []))
+        totals.append(CurrencyTotals(
+            counter=rule.name, earned=earned, spent=spent, start_balance=start, end_balance=end,
+            earned_by_level=earned_by_level, earned_by_label=earned_by_label,
+            spent_by_label=spent_by_label,
+            spend_per_fail=round(spent_in_fails / len(failed), 1) if failed else None,
+            typical_continue_price=statistics.median(continues) if continues else None,
+            earned_per_play_minute=_per_minute(earned, play_ms),
+            spent_per_play_minute=_per_minute(spent, play_ms)))
+    return totals

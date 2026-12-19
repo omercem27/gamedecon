@@ -1,0 +1,64 @@
+{
+  "_comment": "Rules for the demo game. Copy this file for your own game and change the texts and boxes. Patterns are case-insensitive regular expressions; boxes are [x1, y1, x2, y2] as fractions of the screen (0 to 1) with the origin at the top-left. Keys that start with an underscore are comments. Check a rules file with: python3 -m gamedecon check-rules my_rules.json",
+  "game": "Demo Blocks",
+  "author": "GameDecon demo",
+  "level": {"pattern": "^Level\\s*(\\d+)\\b", "box": [0.5, 0.0, 1.0, 0.06]},
+  "screens": [
+    {"name": "complete", "text": ["LEVEL COMPLETE"], "box": [0.0, 0.36, 1.0, 0.5]},
+    {"name": "failed", "text": ["LEVEL FAILED"], "box": [0.0, 0.36, 1.0, 0.5]},
+    {"name": "continue", "text": ["^CONTINUE\\?$"], "box": [0.0, 0.36, 1.0, 0.5]},
+    {"name": "tutorial", "text": ["^NEW (BLOCKER|BOOSTER)$"], "box": [0.05, 0.3, 0.95, 0.6]},
+    {"name": "shop", "text": ["^SHOP$"], "box": [0.0, 0.13, 1.0, 0.24], "only_without_level": true},
+    {"name": "ad", "text": ["^ADVERTISEMENT$"], "box": [0.0, 0.05, 1.0, 0.1]},
+    {"name": "home", "text": ["^PLAY$"], "box": [0.2, 0.52, 0.8, 0.64], "only_without_level": true},
+    {"name": "play", "_comment": "the level timer: play screens of levels that show no level number", "text": ["^\\d{1,2}:\\d\\d$"], "box": [0.3, 0.06, 0.7, 0.115]}
+  ],
+  "default_with_level": "play",
+  "default": "other",
+  "play_screens": ["play"],
+  "win_screens": ["complete"],
+  "fail_screens": ["failed"],
+  "menu_screens": ["home"],
+  "shop_screens": ["shop"],
+  "ad_screens": ["ad"],
+  "overlay_screens": ["tutorial"],
+  "continue_screens": ["continue"],
+  "counters": [
+    {"name": "coins", "box": [0.0, 0.0, 0.5, 0.06], "kind": "currency"},
+    {"name": "timer", "box": [0.3, 0.06, 0.7, 0.115], "kind": "timer", "format": "m:ss"}
+  ],
+  "difficulty": {"box": [0.0, 0.115, 1.0, 0.17], "default": "Normal",
+                 "labels": {"Very Hard": ["^VERY HARD$"], "Hard": ["^HARD$"]}},
+  "boosters": [
+    {"name": "Hammer", "type": "Gameplay", "icon_box": [0.1481, 0.7564, 0.2963, 0.8265],
+     "count_box": [0.1296, 0.8248, 0.3148, 0.865], "count_pattern": "x?\\s*({number})",
+     "overlay_text": ["^HAMMER!?$"], "overlay_box": [0.0, 0.44, 1.0, 0.5],
+     "design_purpose": "Removes one cell when the player is stuck."},
+    {"name": "Shuffle", "type": "Gameplay", "icon_box": [0.4259, 0.7564, 0.5741, 0.8265],
+     "count_box": [0.4074, 0.8248, 0.5926, 0.865], "count_pattern": "x?\\s*({number})",
+     "overlay_text": ["^SHUFFLE!?$"], "overlay_box": [0.0, 0.44, 1.0, 0.5],
+     "price": {"counter": "coins", "amount": 100}},
+    {"name": "Bomb", "type": "Gameplay", "icon_box": [0.7037, 0.7564, 0.8519, 0.8265],
+     "count_box": [0.6852, 0.8248, 0.8704, 0.865], "count_pattern": "x?\\s*({number})"}
+  ],
+  "blockers": [
+    {"name": "Ice", "icon": "icons/ice.png", "placement": "Block"},
+    {"name": "Chain", "icon": "icons/chain.png", "placement": "Block",
+     "description": "Locks a cell until the cells next to it are cleared."}
+  ],
+  "tutorial": {"screens": ["tutorial"], "box": [0.05, 0.3, 0.95, 0.6]},
+  "board": {"box": [0.04, 0.18, 0.96, 0.66]},
+  "level_metrics": [
+    {"header": "Level Play Time (sec)", "source": "play_seconds"},
+    {"header": "Level Timer (sec)", "source": "timer_start"},
+    {"header": "Time Remaining at Completion", "source": "timer_end", "highlight_at_or_below": 30},
+    {"header": "Board Size", "source": "board_size"},
+    {"header": "Color Count", "source": "color_count"},
+    {"header": "Initial Empty Cells", "source": "empty_cells"},
+    {"header": "Blocker Cells", "source": "blocker_count"},
+    {"header": "Attempts", "source": "attempts"},
+    {"header": "Continues", "source": "continues"},
+    {"header": "Fun (1-5)", "source": "manual"}
+  ],
+  "audio": {"window_ms": 100}
+}
