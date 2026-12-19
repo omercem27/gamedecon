@@ -101,6 +101,23 @@ def _attempts_section(analysis: Analysis) -> List[str]:
     return lines
 
 
+def _balance_check(totals: CurrencyTotals) -> str:
+    """Start + earned - spent - resets (+ changes between files) against the end balance."""
+    if totals.start_balance is None or totals.end_balance is None:
+        return "no start or end balance was read"
+    expected = (totals.start_balance + totals.earned - totals.spent - totals.reset
+                + totals.between_recordings)
+    verdict = "matches" if abs(expected - totals.end_balance) < 1e-6 else \
+        "does not match: %s unaccounted (changes the counter was not seen making)" % _money(
+            totals.end_balance - expected)
+    return "%s + %s - %s%s%s = %s; the end balance %s %s" % (
+        _money(totals.start_balance), _money(totals.earned), _money(totals.spent),
+        " - %s reset" % _money(totals.reset) if totals.reset else "",
+        " + %s between files" % _money(totals.between_recordings)
+        if totals.between_recordings else "",
+        _money(expected), _money(totals.end_balance), verdict)
+
+
 def _currency_lines(totals: CurrencyTotals) -> List[str]:
     by_level = ", ".join("level %s: %s" % (level, _money(amount))
                          for level, amount in totals.earned_by_level.items()) or "-"
@@ -110,7 +127,12 @@ def _currency_lines(totals: CurrencyTotals) -> List[str]:
         "### %s" % totals.counter, "",
         "- Balance: %s at the start, %s at the end" % (_money(totals.start_balance),
                                                        _money(totals.end_balance)),
-        "- Earned: %s; spent: %s" % (_money(totals.earned), _money(totals.spent)),
+        "- Earned: %s; spent: %s%s%s" % (
+            _money(totals.earned), _money(totals.spent),
+            "; taken by resets: %s" % _money(totals.reset) if totals.reset else "",
+            "; changed between recording files: %s" % _money(totals.between_recordings)
+            if totals.between_recordings else ""),
+        "- Check: %s" % _balance_check(totals),
         "- Earned per level: %s" % by_level,
         "- Spent on: %s" % spent,
         "- Typical spend per failed attempt: %s" % _money(totals.spend_per_fail),
@@ -149,7 +171,7 @@ def markdown(analysis: Analysis, coverage_report: Sequence[str]) -> str:
                  summary.wins, summary.fails, summary.unknown + summary.open)]
     if summary.win_rate is not None:
         lines.append("Win rate over decided attempts: %.0f%%" % (summary.win_rate * 100))
-    lines += ["Analysis id: %s" % summary.analysis_id, ""]
+    lines += ["Analysis id: %s (GameDecon %s)" % (summary.analysis_id, summary.gamedecon), ""]
     lines += _time_section(summary) + [""] + _levels_section(summary) + [""]
     lines += _attempts_section(analysis) + [""] + _economy_section(analysis) + [""]
     lines += ["## Coverage", "", "```"] + list(coverage_report) + ["```", ""]

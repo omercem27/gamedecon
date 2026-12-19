@@ -3,7 +3,7 @@ import unittest
 
 from helpers import RULES_CONFIG, make_rules, timeline_of
 
-from gamedecon.counters import counter_changes, read_counters
+from gamedecon.counters import counter_changes, read_counters, read_one
 from gamedecon.economy import build_events, currency_totals
 from gamedecon.model import Text
 from gamedecon.features import add_price_uses, build_rows, fill_attempts
@@ -34,6 +34,62 @@ class CounterTest(unittest.TestCase):
         self.assertEqual(counter_changes(readings, scan.frames, rules)["coins"], [])
         self.assertEqual(readings["coins"][8].status, "spike_removed")
         self.assertEqual(readings["coins"][8].value, 1250)
+
+    def test_a_counter_can_sit_elsewhere_on_one_screen(self):
+        # GD-09: the coins are top left in play but in the middle of the shop.
+        counters = [dict(counter) for counter in RULES_CONFIG["counters"]]
+        counters[0]["boxes"] = {"shop": [0.0, 0.4, 1.0, 0.55]}
+        scan, rules, _ = timeline_of([(2, ["PLAY", coins(500)]), (2, ["SHOP"])],
+                                     rules=make_rules(counters=counters))
+        for frame in scan.frames[8:]:
+            frame.texts.append(Text(s="420", x=0.45, y=0.5, w=0.1, h=0.03, conf=1.0))
+            frame.texts.append(Text(s="Coins 9999", x=0.05, y=0.03, w=0.3, h=0.03, conf=1.0))
+        rule = rules.counters[0]
+        values = [read_one(frame, rule, rules.min_conf).value for frame in scan.frames[::8]]
+        self.assertEqual(values, [500, 420])
+
+    def test_two_rises_with_a_long_hidden_gap_are_two_changes(self):
+        # A reward of +46, the counter hidden for 12 s, then another +4.
+        scan, rules, _ = timeline_of([(2, ["PLAY", coins(0)]), (0.25, ["PLAY", coins(46)]),
+                                      (12, ["ADVERTISEMENT"]), (2, ["PLAY", coins(50)])])
+        readings = read_counters(scan.frames, rules)
+        changes = counter_changes(readings, scan.frames, rules)["coins"]
+        self.assertEqual([(c.before, c.after) for c in changes], [(0, 46), (46, 50)])
+
+    def test_text_that_does_not_match_the_counter_pattern_is_not_the_counter(self):
+        # A sign in the game world passes through the counter's box.
+        counters = [dict(counter) for counter in RULES_CONFIG["counters"]]
+        counters[0]["pattern"] = "^Coins ({number})$"
+        scan, rules, _ = timeline_of([(1, ["PLAY", coins(10)]), (1, ["PLAY", "Coins 12.5"]),
+                                      (1, ["PLAY"])], rules=make_rules(counters=counters))
+        for frame in scan.frames[8:]:
+            frame.texts.append(Text(s="Craft:", x=0.05, y=0.03, w=0.1, h=0.03, conf=1.0))
+        rule = rules.counters[0]
+        statuses = [read_one(frame, rule, rules.min_conf).status for frame in scan.frames[::4]]
+        self.assertEqual(statuses, ["ok", "unparsed", "missing"])
+
+    def test_a_misread_held_for_two_frames_is_removed(self):
+        # GD-08: gems 100, "10" for two frames, 100 again.
+        scan, rules, _ = timeline_of([(2, ["PLAY", coins(100)]), (0.5, ["PLAY", coins(10)]),
+                                      (2, ["PLAY", coins(100)])])
+        readings = read_counters(scan.frames, rules)
+        self.assertEqual(counter_changes(readings, scan.frames, rules)["coins"], [])
+
+    def test_a_short_value_far_outside_both_neighbours_is_removed(self):
+        # GD-08: 171, "4520" for a moment, then 432 (a real +261).
+        scan, rules, _ = timeline_of([(2, ["PLAY", coins(171)]), (0.25, ["PLAY", coins(4520)]),
+                                      (2, ["PLAY", coins(432)])])
+        readings = read_counters(scan.frames, rules)
+        changes = counter_changes(readings, scan.frames, rules)["coins"]
+        self.assertEqual([(c.before, c.after) for c in changes], [(171, 432)])
+
+    def test_a_refill_timer_in_the_coin_box_is_not_millions(self):
+        # GD-06: "24m" (minutes) used to read as 24,000,000.
+        scan, rules, _ = timeline_of([(2, ["PLAY", coins(242)]), (0.25, ["PLAY", "Coins 24m"]),
+                                      (2, ["PLAY", coins(2)])])
+        readings = read_counters(scan.frames, rules)
+        changes = counter_changes(readings, scan.frames, rules)["coins"]
+        self.assertEqual([(c.before, c.after) for c in changes], [(242, 2)])
 
     def test_a_count_up_is_one_change_with_the_final_value(self):
         steps = [(2, ["LEVEL COMPLETE!", coins(1250)])]
@@ -136,6 +192,28 @@ class EconomyTest(unittest.TestCase):
         self.assertEqual([(e.delta, e.label) for e in events], [(-225, "reset"), (-50, "purchase")])
         totals = currency_totals(events, readings, timeline, rules)
         self.assertEqual(totals[0].spent, 50)
+        self.assertEqual(totals[0].reset, 225)
+
+    def test_a_reset_screen_seen_earlier_does_not_make_a_later_spend_a_reset(self):
+        # The prestige panel was looked at, then the player went on and spent coins.
+        screens = RULES_CONFIG["screens"] + [
+            {"name": "prestige", "text": ["^PRESTIGE$"], "box": [0.0, 0.3, 1.0, 0.7]}]
+        counters = [dict(counter) for counter in RULES_CONFIG["counters"]]
+        counters[0]["reset_screens"] = ["prestige"]
+        rules = make_rules(screens=screens, menu_screens=["home", "prestige"], counters=counters)
+        _, _, _, _, _, events = analyse([
+            (2, ["PLAY", coins(375)]), (2, ["PRESTIGE"]), (2, ["SHOP"]),
+            (2, ["SHOP", coins(375)]), (2, ["SHOP", coins(300)])], rules=rules)
+        self.assertEqual([(e.delta, e.label) for e in events], [(-75, "purchase")])
+
+    def test_numbers_in_an_ad_between_two_showings_of_a_result_are_not_booked(self):
+        # GD-03: an ad shows its own counter where the coins are.
+        _, _, _, _, _, events = analyse([
+            (3, ["Level 1", coins(500)]), (2, ["LEVEL COMPLETE!", coins(500)]),
+            (2, ["Open Store", coins(699)]), (2, ["Open Store", coins(99)]),
+            (2, ["Open Store", coins(699)]), (1, ["LEVEL COMPLETE!", coins(500)]),
+            (2, ["PLAY", coins(500)])])
+        self.assertEqual(labels(events), [])
 
     def test_totals(self):
         _, rules, timeline, readings, _, events = analyse([

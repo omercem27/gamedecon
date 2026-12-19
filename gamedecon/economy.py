@@ -109,9 +109,12 @@ def label_change(change: Change, uses: Sequence[BoosterUse], context: _Context) 
     if not context.contiguous(change.previous, change.first):
         return "between_recordings"
     if drop:
-        resets = context.rules.reset_screens
+        # A reset is seen on the reset screen itself, or right after it (the counter may be
+        # hidden there). Reset screens further back do not count: they belong to an earlier
+        # moment, not to this fall.
+        resets = context.rules.resets_of(change.counter)
         if resets and (context.screen_of(change.first) in resets
-                       or any(run.screen in resets for run in between)):
+                       or (between and between[-1].screen in resets)):
             return "reset"
         booster = _booster_for_price(change, uses, context, role)
         if booster:
@@ -133,6 +136,10 @@ def label_change(change: Change, uses: Sequence[BoosterUse], context: _Context) 
 
 def _judge(event: CounterEvent, change: Change, context: _Context) -> None:
     """How sure the event is: hidden time, screens in between, rounded balances."""
+    first = context.frames.get(_frame_key(change.first.frame.video, change.first.frame.ms))
+    if first is not None and first.assumed == "play":
+        event.flag("the counter changed on a stretch that was only assumed to be play (no play "
+                   "screen was recognised there)", "low")
     step = context.line_ms(change.previous)
     hidden = change.first.frame.session_ms - change.previous.frame.session_ms - step
     event.hidden_ms = max(0, hidden)
@@ -215,6 +222,9 @@ def currency_totals(events: Sequence[CounterEvent], readings: Dict[str, List[Cou
                              if event.delta < 0 and event.attempt_index in failed)
         continues = [-event.delta for event in mine if event.label == "continue"]
         start, end = _first_and_last(readings.get(rule.name, []))
+        others = [event for event in events if event.counter == rule.name]
+        reset = sum(-event.delta for event in others if event.label == "reset")
+        between = sum(event.delta for event in others if event.label == "between_recordings")
         totals.append(CurrencyTotals(
             counter=rule.name, earned=earned, spent=spent, start_balance=start, end_balance=end,
             earned_by_level=earned_by_level, earned_by_label=earned_by_label,
@@ -222,5 +232,6 @@ def currency_totals(events: Sequence[CounterEvent], readings: Dict[str, List[Cou
             spend_per_fail=round(spent_in_fails / len(failed), 1) if failed else None,
             typical_continue_price=statistics.median(continues) if continues else None,
             earned_per_play_minute=_per_minute(earned, play_ms),
-            spent_per_play_minute=_per_minute(spent, play_ms)))
+            spent_per_play_minute=_per_minute(spent, play_ms), reset=reset,
+            between_recordings=between))
     return totals

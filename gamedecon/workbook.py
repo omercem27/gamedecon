@@ -344,7 +344,8 @@ def build_levels(ws: object, analysis: Analysis, out_dir: str, with_icons: bool)
     last_row = _level_rows(ws, analysis, notes_column)
     ws.freeze_panes = "C3"  # type: ignore[attr-defined]
     if last_row >= FIRST_DATA_ROW:
-        _difficulty_dropdown(ws, last_row, analysis.difficulties)
+        if analysis.difficulties:
+            _difficulty_dropdown(ws, last_row, analysis.difficulties)
         _conditional_formats(ws, analysis.metric_columns, last_row)
 
 
@@ -430,6 +431,7 @@ def build_summary(ws: object, analysis: Analysis, coverage_report: Sequence[str]
     for totals in summary.economy:
         name = totals.counter
         rows += [("%s earned" % name, totals.earned), ("%s spent" % name, totals.spent),
+                 ("%s taken by resets" % name, totals.reset),
                  ("%s at the start" % name, totals.start_balance),
                  ("%s at the end" % name, totals.end_balance),
                  ("%s spent per failed attempt" % name, totals.spend_per_fail),
@@ -438,6 +440,7 @@ def build_summary(ws: object, analysis: Analysis, coverage_report: Sequence[str]
                  ("%s spent per minute of play" % name, totals.spent_per_play_minute)]
     rows += [(key, value) for key, value in summary.coverage.items()]
     rows.append(("Analysis id", summary.analysis_id))
+    rows.append(("GameDecon version", summary.gamedecon))
     last = write_table(ws, (["Item", "Value"], [list(row) for row in rows]))
     ws.column_dimensions["A"].width = 36.0  # type: ignore[attr-defined]
     ws.column_dimensions["B"].width = 24.0  # type: ignore[attr-defined]

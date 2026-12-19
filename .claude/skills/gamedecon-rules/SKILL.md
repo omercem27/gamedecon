@@ -65,7 +65,8 @@ key; `docs/DESIGN_RULES.md` how roles are used.
 - A `box` on every screen rule with about 0.03 margin; anchored patterns (`^...$`) for whole
   texts; only texts you saw in the discovery or the frames, exactly as read.
 - `level`, `counters` (currencies; a timer with `"format": "m:ss"`; `"animation": "both"` only
-  if the game counts spends down), `difficulty` (the game's own words, such as "Medium", are
+  if the game counts spends down; `boxes` when a counter sits elsewhere on some screens;
+  `screens` when another number uses its box somewhere), `difficulty` (the game's own words, such as "Medium", are
   fine), `reset_screens` (prestige or rebirth screens), `boosters`
   (count_box and `count_pattern` `"x?\\s*({number})"`, overlay_text and overlay_box, a price
   when a fixed coin drop comes with using it), `tutorial`, `board`, `level_metrics`.
@@ -114,6 +115,10 @@ rules could fix is left, or after about five rounds.
 ```bash
 python3 -m gamedecon analyze --out OUT --rules RULES
 ```
+
+Clips are short by default (at most 60 s per attempt: its start and its end), and they are
+skipped when the disk would get too full. On long recordings check the free space first;
+`--clips none` skips them.
 
 Read its coverage report. `layout_uncertain` with "the board seems to continue past the ...
 edge of the board box" means the board box is too small: widen it and run again. For blocker

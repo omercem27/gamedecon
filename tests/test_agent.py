@@ -163,12 +163,12 @@ class BackendTest(unittest.TestCase):
         _Stub.requests.clear()
 
     def test_ollama_request(self):
-        answer = OllamaModel("qwen2.5vl:7b", host=self.url).respond(
+        answer = OllamaModel("qwen3-vl:8b", host=self.url).respond(
             "system text", [Message("user", "look", [self.image])])
         self.assertEqual(answer, "ollama says hi")
         path, _, body = _Stub.requests[0]
         self.assertEqual(path, "/api/chat")
-        self.assertEqual(body["model"], "qwen2.5vl:7b")
+        self.assertEqual(body["model"], "qwen3-vl:8b")
         self.assertEqual(body["messages"][0], {"role": "system", "content": "system text"})
         self.assertEqual(len(body["messages"][1]["images"]), 1)
         self.assertFalse(body["stream"])
@@ -200,3 +200,34 @@ class BackendTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DiscoverEdgeTest(unittest.TestCase):
+    """GD-04 and GD-05: discover on an action game."""
+
+    def scan(self):
+        steps = []
+        for level in range(1, 6):
+            # Floating in-world numbers in the middle of the screen during play ...
+            steps += [(0.25, ["Level %d" % level, str(10 + 7 * tick)]) for tick in range(16)]
+            # ... and the result banner in the same place afterwards.
+            steps += [(2, ["Level Completed!"])]
+            steps += [(1, [variant]) for variant in ("Remove Ads", "Rernove Ads", "Remove Adz")]
+        scan = load_script(steps)
+        from gamedecon.model import Text
+        for number, frame in enumerate(scan.frames[:40]):
+            # A sign beside the track that moves across the screen.
+            frame.texts.append(Text(s="COMPLETED.", x=0.1 + 0.02 * number, y=0.2 + 0.01 * number,
+                                    w=0.1, h=0.03, conf=1.0))
+        return scan
+
+    def test_the_result_banner_is_proposed_even_where_numbers_float_by(self):
+        found = discover(self.scan())
+        wins = [candidate for candidate in found.screens if candidate.role_hint == "win"]
+        self.assertEqual([candidate.texts[0] for candidate in wins], ["Level Completed!"])
+
+    def test_misread_variants_of_one_text_are_one_candidate(self):
+        found = discover(self.scan())
+        ads = [candidate for candidate in found.screens if "Remove Ads" in candidate.texts]
+        self.assertEqual(len(ads), 1)
+        self.assertFalse(any("Rernove Ads" == candidate.texts[0] for candidate in found.screens))

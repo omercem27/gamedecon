@@ -171,7 +171,7 @@ def make_model(spec: str) -> Model:
     if kind == "ollama" and name:
         return OllamaModel(name)
     raise AgentError("Unknown model %r. Use claude, claude:<model id> or ollama:<model name> "
-                     "(for example ollama:qwen2.5vl:7b)." % spec)
+                     "(for example ollama:qwen3-vl:8b)." % spec)
 
 
 # --- Prompts ------------------------------------------------------------------------------

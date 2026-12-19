@@ -102,6 +102,22 @@ def _relabel(stretch: _Stretch, screen: str, reason: str) -> Correction:
                       reason=reason)
 
 
+def _relevel(stretch: _Stretch, level: Optional[int]) -> Correction:
+    """Give the level labels of a short stretch the level around it (a misread label)."""
+    observed_level = stretch.level
+    for frame in stretch.frames:
+        if frame.level is not None:
+            frame.level = level
+            frame.level_repaired = True
+    return Correction(start=stretch.frames[0].ref(), end=stretch.frames[-1].ref(),
+                      frames=len(stretch.frames), observed=stretch.screen,
+                      corrected=stretch.screen, observed_level=observed_level,
+                      corrected_level=level,
+                      reason="a level label of %s read for %d ms between two stretches of "
+                             "level %s was taken as level %s"
+                             % (observed_level, stretch.duration_ms, level, level))
+
+
 # --- Step 1: the state machine ------------------------------------------------------------
 
 def _smooth_flicker(frames: Sequence[Frame], rules: Rules) -> List[Correction]:
@@ -125,6 +141,13 @@ def _smooth_flicker(frames: Sequence[Frame], rules: Rules) -> List[Correction]:
                 continue
             if middle.duration_ms > rules.flicker_ms:
                 continue
+            if middle.screen == before.screen:
+                # Only the level label flickered (13, 15, 13): the middle takes the outer
+                # level. Relabelling the screen would change nothing and loop forever.
+                corrections.append(_relevel(middle, before.level if before.level is not None
+                                            else after.level))
+                changed = True
+                break
             what = "unreadable" if middle.screen == rules.default else '"%s"' % middle.screen
             corrections.append(_relabel(
                 middle, before.screen,
@@ -142,6 +165,8 @@ class _ResultCheck:
     play_since: bool = False
     menu_since: bool = False
     long_unmatched_since: bool = False
+    # The unreadable stretches since the last result (an ad, if the same result comes back).
+    unmatched: List[_Stretch] = field(default_factory=list)
 
 
 def _fix_impossible_results(frames: Sequence[Frame], rules: Rules
@@ -182,10 +207,30 @@ def _fix_impossible_results(frames: Sequence[Frame], rules: Rules
                                around),
                     frame=correction.start, end=correction.end))
                 continue
+            shown_again = (check.last_result_role == role and not check.play_since
+                           and previous is not None and previous.screen == rules.default
+                           and previous.video == stretch.video)
+            if shown_again:
+                # GD-02: the game shows an ad and then the same result screen again. The
+                # stretch in between is not play; it is most likely the ad.
+                gap = [part for part in check.unmatched if part.video == stretch.video]
+                corrections += _mark_ad_gap(gap, rules)
+                items.append(CoverageItem(
+                    kind="state_correction", severity="warning",
+                    detail="The %s screen was shown again at %s after %.1f s of unrecognised "
+                           "screens with no play in between; it was taken as the same result and "
+                           "the time in between as an ad." % (
+                               role, timecode(stretch.frames[0].ms),
+                               sum(part.duration_ms for part in gap) / 1000.0),
+                    frame=gap[0].frames[0].ref(), end=gap[-1].frames[-1].ref()))
+                check = _ResultCheck(last_result_role=role)
+                continue
             assumed = (previous is not None and previous.screen == rules.default
                        and previous.video == stretch.video and not check.play_since
                        and previous.duration_ms >= rules.min_play_ms)
             if assumed:
+                for frame in previous.frames:
+                    frame.assumed = "play"
                 correction = _relabel(previous, _play_screen(rules),
                                       "play assumed before a %s result" % role)
                 corrections.append(correction)
@@ -201,9 +246,25 @@ def _fix_impossible_results(frames: Sequence[Frame], rules: Rules
         elif role == "menu":
             check.menu_since = True
             check.last_result_role = ""
-        elif stretch.screen == rules.default and stretch.duration_ms >= rules.min_play_ms:
-            check.long_unmatched_since = True
+        elif stretch.screen == rules.default:
+            check.unmatched.append(stretch)
+            if stretch.duration_ms >= rules.min_play_ms:
+                check.long_unmatched_since = True
     return corrections, items
+
+
+def _mark_ad_gap(gap: Sequence[_Stretch], rules: Rules) -> List[Correction]:
+    """Mark the unreadable stretches between a result and the same result shown again as an
+    ad: the rules' first ad screen when there is one, and frames that no counter is read on."""
+    corrections = []
+    for part in gap:
+        for frame in part.frames:
+            frame.assumed = "ad"
+        if rules.ad_screens:
+            corrections.append(_relabel(part, rules.ad_screens[0],
+                                        "an unreadable stretch between a result and the same "
+                                        "result shown again was taken as an ad"))
+    return corrections
 
 
 def _play_screen(rules: Rules) -> str:

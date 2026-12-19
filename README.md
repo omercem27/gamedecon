@@ -63,7 +63,7 @@ You can run the agent three ways:
 |---|---|---|
 | Claude Code with the skill | your Claude plan | open the folder in Claude Code |
 | Claude API: `gamedecon agent --model claude` | pay per use | `python3 -m pip install --user anthropic`, then `ant auth login` or `ANTHROPIC_API_KEY` |
-| Local model: `gamedecon agent --model ollama:qwen2.5vl:7b` | free | install [Ollama](https://ollama.com), then `ollama pull qwen2.5vl:7b` |
+| Local model: `gamedecon agent --model ollama:qwen3-vl:8b` | free | install [Ollama](https://ollama.com), then `ollama pull qwen3-vl:8b` |
 
 `python3 -m gamedecon discover --out OUT` gives the same starting point with no model at all:
 a summary of the recording and a draft rules file.

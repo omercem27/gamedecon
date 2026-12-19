@@ -109,7 +109,7 @@ _LEVEL_KEYS = ("pattern", "box", "first_level")
 _SCREEN_KEYS = ("name", "text", "box", "only_without_level", "all")
 _REGION_KEYS = ("name", "box")
 _COUNTER_KEYS = ("name", "box", "kind", "pattern", "format", "decimals", "suffixes", "screens",
-                 "animation")
+                 "animation", "reset_screens", "boxes")
 _DIFFICULTY_KEYS = ("box", "default", "labels")
 _BOOSTER_KEYS = ("name", "type", "icon_box", "count_box", "count_pattern", "overlay_text",
                  "overlay_box", "price", "design_purpose")
@@ -215,6 +215,16 @@ class CounterRule:
     suffixes: str = DEFAULT_SUFFIXES
     screens: Optional[List[str]] = None  # where it is expected; None = learned from the data
     animation: str = DEFAULT_COUNTER_ANIMATION  # currencies: which changes count up/down
+    # Screens where this currency is taken away without being spent (a prestige reset).
+    # None = the top-level "reset_screens".
+    reset_screens: Optional[List[str]] = None
+    # A box per screen, for a counter that sits elsewhere on some screens; `box` is used on
+    # every other screen.
+    boxes: Dict[str, Box] = field(default_factory=dict)
+
+    def box_on(self, screen: str) -> Optional[Box]:
+        """Where this counter is on a screen."""
+        return self.boxes.get(screen, self.box)
 
     def parse(self, text: str) -> ParsedNumber:
         """Read this counter's value from one recognised text, by this counter's settings.
@@ -234,7 +244,8 @@ class DifficultyRule:
     """Where the difficulty banner is and which on-screen texts mean which difficulty.
 
     The names are free: "Hard" and "Very Hard" as in the owner's format, or the game's own
-    words ("Easy", "Medium"). `default` is written when no banner is shown."""
+    words ("Easy", "Medium"). `default` is written when no banner is shown; "" leaves the
+    cell empty."""
     box: Optional[Box] = None
     default: str = DEFAULT_DIFFICULTY
     labels: Dict[str, List[TextPattern]] = field(default_factory=dict)  # name -> its texts
@@ -246,7 +257,7 @@ class DifficultyRule:
         others = [name for name in self.labels if name != self.default]
         if all(name in DIFFICULTIES for name in others):
             others = [name for name in DIFFICULTIES if name in others]
-        return [self.default] + others
+        return ([self.default] if self.default else []) + others
 
 
 @dataclass
@@ -342,7 +353,7 @@ class Rules:
     coverage_gap_ms: int = DEFAULT_COVERAGE_GAP_MS
     min_conf: float = DEFAULT_MIN_CONF
     settle_ms: int = DEFAULT_SETTLE_MS
-    spike_max_ms: Optional[int] = None   # None = one sampling step
+    spike_max_ms: Optional[int] = None   # None = two sampling steps, at most a second
     regions: List[Region] = field(default_factory=list)
     counters: List[CounterRule] = field(default_factory=list)
     difficulty: DifficultyRule = field(default_factory=DifficultyRule)
@@ -353,8 +364,16 @@ class Rules:
     level_metrics: List[MetricColumn] = field(default_factory=list)
     level_metrics_title: str = DEFAULT_METRICS_TITLE
     # Screens where a currency is taken away without being spent (a prestige or rebirth
-    # reset). A fall there is labelled "reset" and not counted as spent.
+    # reset). A fall there is labelled "reset" and not counted as spent. A counter's own
+    # "reset_screens" replace these for that counter.
     reset_screens: List[str] = field(default_factory=list)
+
+    def resets_of(self, counter: str) -> List[str]:
+        """The reset screens that apply to one counter."""
+        for rule in self.counters:
+            if rule.name == counter and rule.reset_screens is not None:
+                return rule.reset_screens
+        return self.reset_screens
     audio: AudioRule = field(default_factory=AudioRule)
     warnings: List[str] = field(default_factory=list)  # worth telling the owner; not errors
     path: str = ""                       # the file these rules were loaded from
@@ -411,6 +430,8 @@ class Rules:
             candidates.append(('screen "%s"' % screen.name, screen.box))
         for counter in self.counters:
             candidates.append(('counter "%s"' % counter.name, counter.box))
+            for screen, box in counter.boxes.items():
+                candidates.append(('counter "%s" on "%s"' % (counter.name, screen), box))
         candidates.append(("difficulty", self.difficulty.box))
         for booster in self.boosters:
             candidates.append(('booster "%s" count' % booster.name, booster.count_box))
@@ -446,7 +467,7 @@ class Rules:
             if screen.text and screen.box is None:
                 names.append('screen "%s"' % screen.name)
         for counter in self.counters:
-            if counter.box is None:
+            if counter.box is None and not counter.boxes:
                 names.append('counter "%s"' % counter.name)
         if self.difficulty.labels and self.difficulty.box is None:
             names.append("difficulty")
@@ -1010,8 +1031,13 @@ def _load_counter(section: _Section, rules: Rules) -> CounterRule:
         suffixes=_load_suffixes(section),
         screens=section.strings("screens") if section.has("screens") else None,
         animation=section.choice("animation", COUNTER_ANIMATIONS, DEFAULT_COUNTER_ANIMATION),
+        reset_screens=section.strings("reset_screens") if section.has("reset_screens") else None,
+        boxes=_load_screen_boxes(section),
     )
-    if section.values and not section.has("box") and not section.has("pattern"):
+    _check_screen_names(list(counter.boxes), "boxes", rules, section)
+    _check_screen_names(counter.reset_screens or [], "reset_screens", rules, section)
+    if section.values and not section.has("box") and not section.has("pattern") \
+            and not section.has("boxes"):
         section.error('it needs a "box" (where the number is on screen) or a "pattern" (the '
                       'text around the number), otherwise any number on screen would be taken.')
     if section.has("animation") and counter.kind != "currency":
@@ -1023,12 +1049,25 @@ def _load_counter(section: _Section, rules: Rules) -> CounterRule:
     return counter
 
 
+def _load_screen_boxes(section: _Section) -> Dict[str, Box]:
+    """A counter's "boxes": {"screen name": [x1, y1, x2, y2], ...}."""
+    boxes: Dict[str, Box] = {}
+    for screen, value in section.mapping("boxes").items():
+        inner = _Section({screen: value}, '%s "boxes"' % section.where, (screen,),
+                         section.problems)
+        box = inner.box(screen)
+        if box is not None:
+            boxes[screen] = box
+    return boxes
+
+
 def _load_suffixes(section: _Section) -> str:
-    """Read the suffix letters a counter may show ("KM"), in upper case."""
-    suffixes = section.text("suffixes", DEFAULT_SUFFIXES).upper()
-    unknown = [letter for letter in suffixes if letter not in SUFFIX_MULTIPLIERS]
+    """Read the suffix letters a counter may show ("KMk"), matched as written."""
+    suffixes = section.text("suffixes", DEFAULT_SUFFIXES)
+    unknown = [letter for letter in suffixes if letter.upper() not in SUFFIX_MULTIPLIERS]
     if unknown:
-        section.error('"suffixes" may only contain the letters %s, found %s.'
+        section.error('"suffixes" may only contain the letters %s (upper or lower case, '
+                      'matched as written), found %s.'
                       % (", ".join(sorted(SUFFIX_MULTIPLIERS)), _quote(section.values["suffixes"])))
         return DEFAULT_SUFFIXES
     return suffixes
@@ -1038,9 +1077,9 @@ def _load_difficulty(top: _Section, problems: _Problems) -> DifficultyRule:
     if not top.has("difficulty"):
         return DifficultyRule()
     section = _Section(top.values["difficulty"], '"difficulty"', _DIFFICULTY_KEYS, problems)
+    # "default": "" leaves the cell empty where no banner is read, instead of a guess.
     rule = DifficultyRule(box=section.box("box"),
-                          default=section.text("default", DEFAULT_DIFFICULTY).strip()
-                          or DEFAULT_DIFFICULTY)
+                          default=section.text("default", DEFAULT_DIFFICULTY).strip())
     for name, texts in section.mapping("labels").items():
         if not name.strip() or "," in name or '"' in name:
             section.error('the label "%s" cannot be a difficulty name: it needs a name without '

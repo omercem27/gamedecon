@@ -41,6 +41,9 @@ EVIDENCE_LEDGER = "evidence.json"
 REGIONS_FILE = "regions.json"
 CLIP_LEAD_MS = 1000               # a clip starts this long before the first play frame
 CLIP_TAIL_MS = 2000               # and ends this long after the result screen
+CLIP_MODES = ("short", "full", "none")
+DEFAULT_CLIP_SECONDS = 60         # "short" clips: a longer attempt keeps its start and its end
+CLIP_SPACE_MARGIN = 2 * 1024 ** 3  # clips are skipped unless this much disk stays free
 TERMINAL_COVERAGE_ITEMS = 25      # the terminal shows this many items; the files show all
 OUTPUT_FILES = ("summary.json", "report.md", "deconstruction.xlsx", "clips.html")
 RUN_FOLDERS = ("scan-parts", "audio", "frames", "boards", "icons", "clips", "sheets")
@@ -172,6 +175,8 @@ class RunOptions:
     regions: bool = False
     author: str = ""
     fresh: bool = False
+    clips: str = "short"
+    clip_seconds: int = DEFAULT_CLIP_SECONDS
 
 
 def plan_regions(rules: Rules, out_dir: str, settings: ScanSettings, say: Say) -> List[str]:
@@ -224,7 +229,8 @@ def run(options: RunOptions, say: Say = print) -> Optional[Analysis]:
             "--out %s (or python3 -m gamedecon discover --out %s to start by hand)."
             % (options.out_dir, options.out_dir))
         return None
-    return analyze(options.out_dir, options.rules_path, options.author, say=say)
+    return analyze(options.out_dir, options.rules_path, options.author, say=say,
+                   clips=options.clips, clip_seconds=options.clip_seconds)
 
 
 def read_loudness(videos: Sequence[Tuple[str, str]], out_dir: str, rules: Rules, say: Say) -> None:
@@ -439,12 +445,21 @@ class _Analyzer:
 
     # Clips.
 
-    def make_clips(self, timeline: Timeline) -> None:
-        """One clip per attempt, from a second before play to two seconds after the result."""
+    def plan_clips(self, timeline: Timeline, mode: str, max_ms: int
+                   ) -> List[Tuple[Attempt, ClipRequest]]:
+        """One clip per attempt, from a second before play to two seconds after the result.
+
+        "short" (the default) keeps a long attempt's first and last `max_ms / 2`; "full" keeps
+        all of it; "none" cuts no clips. Clips are skipped, with a coverage item, when they
+        would leave less than `CLIP_SPACE_MARGIN` of free disk."""
+        if mode == "none":
+            return []
         videos = {video.name: video for video in self.scan.videos}
         requests = []
         for attempt in timeline.attempts:
             segments = self.clip_segments(attempt, videos)
+            if mode == "short":
+                segments = shorten_segments(segments, max_ms)
             if not segments:
                 continue
             name = "attempt_%03d_level_%03d_try_%d.mp4" % (attempt.index, attempt.level,
@@ -454,15 +469,43 @@ class _Analyzer:
             self.evidence.want(relative, repr(segments))
             requests.append((attempt, ClipRequest(os.path.join(self.out_dir, relative), segments)))
             attempt.clip = relative
-        if not requests:
-            return
+        needed = sum(self.clip_bytes(request) for _, request in requests
+                     if not os.path.exists(request.output))
+        free = shutil.disk_usage(self.out_dir).free
+        if requests and needed + CLIP_SPACE_MARGIN > free:
+            for attempt, _ in requests:
+                attempt.clip = ""
+            self.items.append(CoverageItem(
+                kind="clips_skipped", severity="warning",
+                detail="The clips were not cut: they need about %.1f GB and %.1f GB of disk is "
+                       "free. Free some space, or use --clips short --clip-seconds 30, or "
+                       "--clips none." % (needed / 1024.0 ** 3, free / 1024.0 ** 3)))
+            return []
+        return requests
+
+    def clip_bytes(self, request: ClipRequest) -> int:
+        """About how large a clip will be: the bytes per second of its recordings."""
+        total = 0.0
+        durations = {self.video_paths[video.name]: video.duration_ms
+                     for video in self.scan.videos if video.name in self.video_paths}
+        for path, start, end in request.segments:
+            duration = durations.get(path) or 0
+            if duration and os.path.exists(path):
+                total += os.path.getsize(path) * (end - start) / float(duration)
+        return int(total)
+
+    def cut_clips(self, requests: Sequence[Tuple[Attempt, ClipRequest]]) -> bool:
+        """Cut the planned clips; True when any failed (its link is then removed)."""
+        failed = False
         for (attempt, _), result in zip(requests, clips([request for _, request in requests])):
             if not result.ok:
+                failed = True
                 attempt.clip = ""
                 self.items.append(CoverageItem(kind="clip_failed", severity="warning",
                                                detail="The clip of attempt %d could not be cut: %s"
                                                       % (attempt.index, result.problem),
                                                frame=attempt.start, attempt_index=attempt.index))
+        return failed
 
     def clip_segments(self, attempt: Attempt, videos: Dict[str, object]
                       ) -> List[Tuple[str, int, int]]:
@@ -497,14 +540,43 @@ class _Analyzer:
         return self.grab_frames(refs, "frames")
 
 
+def shorten_segments(segments: Sequence[Tuple[str, int, int]], max_ms: int
+                     ) -> List[Tuple[str, int, int]]:
+    """Keep at most `max_ms` of a clip: its first and its last half, in order."""
+    total = sum(end - start for _, start, end in segments)
+    if max_ms <= 0 or total <= max_ms:
+        return list(segments)
+    head = _take(segments, max_ms // 2)
+    tail = [(path, -end, -start) for path, start, end in
+            _take([(path, -end, -start) for path, start, end in reversed(segments)],
+                  max_ms - max_ms // 2)]
+    return head + list(reversed(tail))
+
+
+def _take(segments: Sequence[Tuple[str, int, int]], wanted: int) -> List[Tuple[str, int, int]]:
+    """The first `wanted` ms of a list of segments."""
+    kept = []
+    for path, start, end in segments:
+        if wanted <= 0:
+            break
+        length = min(end - start, wanted)
+        kept.append((path, start, start + length))
+        wanted -= length
+    return kept
+
+
 def _file_safe(name: str) -> str:
     return "".join(character if character.isascii() and character.isalnum() else "_"
                    for character in name).lower()
 
 
 def analyze(out_dir: str, rules_path: str, author: str = "", ocr_path: str = "",
-            say: Say = print) -> Analysis:
-    """Analyse an existing ocr.jsonl and write every result into `out_dir`."""
+            say: Say = print, clips: str = "short",
+            clip_seconds: int = DEFAULT_CLIP_SECONDS) -> Analysis:
+    """Analyse an existing ocr.jsonl and write every result into `out_dir`.
+
+    The clips are cut last, after every table and the workbook are written, so that a clip
+    that cannot be cut (a full disk) never costs the analysis."""
     rules = load_rules(rules_path)
     ocr_path = ocr_path or os.path.join(out_dir, "ocr.jsonl")
     scan = load_scan(ocr_path)
@@ -529,7 +601,7 @@ def analyze(out_dir: str, rules_path: str, author: str = "", ocr_path: str = "",
     loudness = {video.name: os.path.join(out_dir, "audio", video.name + ".csv")
                 for video in scan.videos}
     worker.items += _audio_check(timeline, loudness, rules, worker)
-    worker.make_clips(timeline)
+    planned = worker.plan_clips(timeline, clips, clip_seconds * 1000)
     levels, blockers, boosters, columns = build_rows(timeline, facts, rules)
 
     packages = check_packages(worker)
@@ -550,8 +622,13 @@ def analyze(out_dir: str, rules_path: str, author: str = "", ocr_path: str = "",
                         difficulties=rules.difficulty.names())
     frame_files = worker.export_frames(analysis)
     write_outputs(analysis, out_dir, rules, frame_files, packages, say)
+    if planned and worker.cut_clips(planned):
+        # Some clips could not be cut: write the results again without their links.
+        analysis.coverage = build_coverage(scan, timeline, readings, events, worker.items, rules)
+        write_outputs(analysis, out_dir, rules, frame_files, packages, say)
     worker.evidence.finish()
-    _update_manifest(out_dir, analysis_id=summary.analysis_id, outputs="complete")
+    _update_manifest(out_dir, analysis_id=summary.analysis_id, outputs="complete",
+                     analyzed_with=__version__)
     return analysis
 
 

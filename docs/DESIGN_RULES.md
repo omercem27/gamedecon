@@ -107,8 +107,9 @@ truth file agree on them. Every timeline rule (T1-T8) has a unit test in
   status `low_confidence` with the raw text kept. The level label is matched on the text as
   written and then on the repaired token; a repaired level caps the attempt at medium.
 - **Counter cleaning (`counters.py`).** Works on times, per stretch of visibility. A spike is a
-  value held for at most `spike_max_ms` (default one sampling step) whose neighbours on both
-  sides are equal; only spikes are removed (`spike_removed`). No median filter (it moves a real
+  value held for at most `spike_max_ms` (default two sampling steps, at most one second, at
+  least one step) whose neighbours on both sides are equal, or that is more than five times
+  above both neighbours or below both; only spikes are removed (`spike_removed`). No median filter (it moves a real
   change one line early). Count-up/down animations apply to kind `currency` only: consecutive
   changes in one direction with less than `settle_ms` (default 750) between them form one
   event. By default only rises are merged (`"animation": "up"`): games count rewards up but

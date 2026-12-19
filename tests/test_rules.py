@@ -64,6 +64,8 @@ class RulesTest(unittest.TestCase):
         rules = make_rules(difficulty={"box": [0.0, 0.15, 1.0, 0.2], "default": "Easy",
                                        "labels": {"Medium": ["^MEDIUM$"], "Hard": ["^HARD$"]}})
         self.assertEqual(rules.difficulty.names(), ["Easy", "Medium", "Hard"])
+        empty = make_rules(difficulty={"default": "", "labels": {"Hard": ["^HARD$"]}})
+        self.assertEqual((empty.difficulty.default, empty.difficulty.names()), ("", ["Hard"]))
         # A comma would break the workbook's drop-down list.
         self.assertEqual(len(problems_of(dict(RULES_CONFIG,
                                               difficulty={"labels": {"A,B": ["X"]}}))), 1)

@@ -28,6 +28,18 @@ class NumberTest(unittest.TestCase):
         self.assertIsNone(self.value("---"))
         self.assertEqual(parse_number("12.5").status, "unparsed")
 
+    def test_a_lookalike_split_off_by_a_space_is_not_dropped(self):
+        # GD-07: "500 O" is 5000 with a space, never 500.
+        self.assertIsNone(self.value("500 O"))
+        self.assertIsNone(self.value("500 O", pattern=compile_pattern("({number})")))
+        self.assertEqual(self.value("500O"), 5000)
+
+    def test_suffix_letters_are_matched_as_written(self):
+        # GD-06: a lower-case "m" next to a number is usually minutes.
+        self.assertIsNone(self.value("24m"))
+        self.assertEqual(self.value("12.5k"), 12500)
+        self.assertEqual(self.value("1.5m", suffixes="KMkm"), 1500000)
+
     def test_rounded_values_say_how_rounded_they_are(self):
         self.assertEqual(parse_number("12.5K").resolution, 100)
         self.assertEqual(parse_number("1,250").resolution, 1)

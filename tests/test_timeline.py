@@ -87,6 +87,36 @@ class TimelineTest(unittest.TestCase):
         self.assertEqual(timeline.attempts[0].confidence, "medium")
 
 
+class ResultShownAgainTest(unittest.TestCase):
+    def test_a_result_shown_again_after_unrecognised_screens_is_the_same_result(self):
+        # GD-02: win, 20 s of an ad that no rule names, the same win again, then level 2.
+        _, _, timeline = timeline_of([(5, play(1)), (2, ["LEVEL COMPLETE!"]),
+                                      (20, ["Install now"]), (1, ["LEVEL COMPLETE!"]),
+                                      (5, play(2)), (1, ["LEVEL FAILED"])])
+        self.assertEqual(results(timeline), [(1, 1, "win"), (2, 1, "fail")])
+        self.assertLessEqual(timeline.attempts[0].play_ms, 5000)
+        self.assertTrue(any("shown again" in item.detail for item in timeline.items))
+
+    def test_the_gap_becomes_the_ad_screen_when_the_rules_have_one(self):
+        _, _, timeline = timeline_of([(5, play(1)), (2, ["LEVEL COMPLETE!"]),
+                                      (20, ["Install now"]), (1, ["LEVEL COMPLETE!"])])
+        self.assertIn("ad", [run.screen for run in timeline.runs])
+
+    def test_a_real_retry_with_play_in_between_still_counts(self):
+        _, _, timeline = timeline_of([(5, play(1)), (1, ["LEVEL FAILED"]), (5, play(1)),
+                                      (1, ["LEVEL FAILED"])])
+        self.assertEqual(results(timeline), [(1, 1, "fail"), (1, 2, "fail")])
+
+
+class LevelFlickerTest(unittest.TestCase):
+    def test_a_level_label_misread_for_one_frame_does_not_hang_or_split(self):
+        # GD-01: 13, 13, 15, 13, 13 on the same play screen used to loop forever.
+        _, _, timeline = timeline_of([(2, play(13)), (0.25, play(15)), (2, play(13)),
+                                      (1, ["LEVEL COMPLETE!"])])
+        self.assertEqual(results(timeline), [(13, 1, "win")])
+        self.assertTrue(any("level label of 15" in item.detail for item in timeline.items))
+
+
 class ResultAfterAdTest(unittest.TestCase):
     def test_a_result_seen_again_after_an_ad_does_not_stretch_the_attempt(self):
         # The win screen, a long ad, the same win screen again.

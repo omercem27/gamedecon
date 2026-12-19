@@ -2,6 +2,7 @@
 from collections import Counter, OrderedDict
 from typing import Dict, List, Sequence
 
+from . import __version__
 from .model import Coverage, CurrencyTotals, ScanData, Summary, TimeSplit, Timeline
 
 # Which screen roles count as which part of the session's time.
@@ -45,7 +46,7 @@ def build_summary(analysis_id: str, scan: ScanData, timeline: Timeline,
     ordered = screen_ms.most_common()
     results = Counter(attempt.result for attempt in timeline.attempts)
     decided = results["win"] + results["fail"]
-    return Summary(
+    return Summary(gamedecon=__version__, 
         analysis_id=analysis_id, frames=len(scan.frames),
         videos=[video.name for video in scan.videos],
         session_seconds=round(sum(video.duration_ms for video in scan.videos) / 1000.0, 1),

@@ -54,7 +54,11 @@ _CYRILLIC_TABLE = str.maketrans(CYRILLIC_TO_LATIN)
 
 # What a suffix multiplies the number by. A counter declares which of these it may show.
 SUFFIX_MULTIPLIERS = {"K": 10 ** 3, "M": 10 ** 6, "B": 10 ** 9, "T": 10 ** 12}
-DEFAULT_SUFFIXES = "KM"  # the two the product brief names ("12.5K", "1M")
+# Suffix letters are matched as written: "K" and "M" as the product brief names them ("12.5K",
+# "1M"), and a lower-case "k". A lower-case "m" is left out on purpose: next to a number it is
+# usually minutes ("24m" on a refill timer), not millions. A game that writes "1.5m" for
+# millions declares "KMkm".
+DEFAULT_SUFFIXES = "KMk"
 
 GROUP_SIZE = 3  # thousands are written in groups of three digits ("1,250,000")
 SECONDS_PER_MINUTE = 60
@@ -222,6 +226,9 @@ def _read_text(text: str, pattern: Optional[Pattern[str]], suffixes: str,
     if pattern is None:
         token = _first_number_like_token(cleaned, suffixes)
         whole = bool(token)
+        if whole:
+            # "500 O": the "O" is most likely a "0" of the same number.
+            whole = not _continues_after(cleaned, cleaned.index(token) + len(token), suffixes)
     else:
         token, whole = _captured_token(cleaned, pattern, suffixes)
     if not whole:
@@ -310,8 +317,14 @@ def _continues_after(text: str, end: int, suffixes: str) -> bool:
         return True
     if rest[0] != " ":
         return False
-    next_word = rest[1:].split(" ", 1)[0]
-    return is_number_like(fold_cyrillic_lookalikes(next_word), suffixes)
+    next_word = fold_cyrillic_lookalikes(rest[1:].split(" ", 1)[0])
+    return is_number_like(next_word, suffixes) or _is_lookalike_word(next_word)
+
+
+def _is_lookalike_word(word: str) -> bool:
+    """True for a short word made only of letters that look like digits ("O" in "500 O"):
+    most likely the end of the number, split off by a space."""
+    return 0 < len(word) <= 3 and all(character in LOOKALIKE_DIGITS for character in word)
 
 
 def _continues_before(text: str, start: int, suffixes: str) -> bool:
@@ -331,9 +344,9 @@ def _split_suffix(token: str, suffixes: str) -> Tuple[str, int]:
     """Split "12.5K" into ("12.5", 1000). Without a declared suffix: (token, 0)."""
     if len(token) < 2:
         return token, 0
-    letter = token[-1].upper()
-    if letter in suffixes.upper() and letter in SUFFIX_MULTIPLIERS:
-        return token[:-1], SUFFIX_MULTIPLIERS[letter]
+    letter = token[-1]
+    if letter in suffixes and letter.upper() in SUFFIX_MULTIPLIERS:
+        return token[:-1], SUFFIX_MULTIPLIERS[letter.upper()]
     return token, 0
 
 

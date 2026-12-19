@@ -48,6 +48,15 @@ def add_scan_options(parser: argparse.ArgumentParser) -> None:
                         help="text-reading processes at a time (default %d)" % DEFAULT_JOBS)
 
 
+def add_clip_options(parser: argparse.ArgumentParser) -> None:
+    """How much of the recording is copied as clips (one per attempt)."""
+    parser.add_argument("--clips", choices=("short", "full", "none"), default="short",
+                        help="short (default): at most --clip-seconds per attempt, its start and "
+                             "its end; full: the whole attempt; none: no clips")
+    parser.add_argument("--clip-seconds", type=int, default=60,
+                        help="the longest a short clip may be (default 60)")
+
+
 def scan_settings(args: argparse.Namespace) -> ScanSettings:
     regions = args.regions or args.quick
     return ScanSettings(fps=args.fps, width=args.width, lang=args.lang, fast=args.fast_ocr,
@@ -68,6 +77,7 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--out", default=DEFAULT_OUT, help="output folder (default %s)" % DEFAULT_OUT)
     run.add_argument("--author", default="", help="name for \"Created by\" in the workbook")
     run.add_argument("--fresh", action="store_true", help="start over in the output folder")
+    add_clip_options(run)
     add_scan_options(run)
 
     analyze = commands.add_parser("analyze", help="redo the analysis after editing the rules")
@@ -76,6 +86,7 @@ def build_parser() -> argparse.ArgumentParser:
     analyze.add_argument("--ocr", default="", help="an ocr.jsonl elsewhere (GameDecon 0.1 style)")
     analyze.add_argument("--frames", default="", help=argparse.SUPPRESS)  # 0.1 option, not needed
     analyze.add_argument("--author", default="")
+    add_clip_options(analyze)
 
     verify = commands.add_parser("verify", help="compare a faster setting with the baseline")
     verify.add_argument("videos", nargs="+")
@@ -128,13 +139,15 @@ def command_run(args: argparse.Namespace) -> int:
     from .pipeline import RunOptions, run
     run(RunOptions(videos=args.videos, rules_path=args.rules, out_dir=args.out,
                    settings=scan_settings(args), jobs=args.jobs,
-                   regions=args.regions or args.quick, author=args.author, fresh=args.fresh))
+                   regions=args.regions or args.quick, author=args.author, fresh=args.fresh,
+                   clips=args.clips, clip_seconds=args.clip_seconds))
     return 0
 
 
 def command_analyze(args: argparse.Namespace) -> int:
     from .pipeline import analyze
-    analyze(args.out, args.rules, args.author, ocr_path=args.ocr)
+    analyze(args.out, args.rules, args.author, ocr_path=args.ocr, clips=args.clips,
+            clip_seconds=args.clip_seconds)
     return 0
 
 

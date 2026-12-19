@@ -70,3 +70,21 @@ class MediaTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ClipLengthTest(unittest.TestCase):
+    """GD-10: clips must not copy whole recordings."""
+
+    def test_a_short_attempt_keeps_its_whole_clip(self):
+        from gamedecon.pipeline import shorten_segments
+        self.assertEqual(shorten_segments([("a", 0, 40000)], 60000), [("a", 0, 40000)])
+
+    def test_a_long_attempt_keeps_its_start_and_its_end(self):
+        from gamedecon.pipeline import shorten_segments
+        self.assertEqual(shorten_segments([("a", 10000, 472000)], 60000),
+                         [("a", 10000, 40000), ("a", 442000, 472000)])
+
+    def test_an_attempt_over_two_files_keeps_the_start_of_one_and_the_end_of_the_other(self):
+        from gamedecon.pipeline import shorten_segments
+        self.assertEqual(shorten_segments([("a", 0, 100000), ("b", 0, 100000)], 60000),
+                         [("a", 0, 30000), ("b", 70000, 100000)])

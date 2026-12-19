@@ -152,6 +152,10 @@ class Frame:
     # look-alike characters ("Level 1O" read as 10). The timeline caps such attempts at
     # medium confidence.
     level_repaired: bool = False
+    # What the state machine had to assume about this frame: "play" (an unreadable stretch
+    # before a result taken as play) or "ad" (an unreadable stretch between a result and the
+    # same result shown again). Counters are not read on "ad" frames.
+    assumed: str = ""
 
     def ref(self) -> FrameRef:
         """The reference that output rows carry to point back at this frame."""
@@ -488,6 +492,8 @@ class CurrencyTotals:
     typical_continue_price: Optional[float]   # median size of `continue` events
     earned_per_play_minute: Optional[float]
     spent_per_play_minute: Optional[float]
+    reset: float = 0.0              # taken away by resets (prestige), not spent
+    between_recordings: float = 0.0  # net change between recording files, in no total
 
 
 @dataclass
@@ -509,6 +515,7 @@ class Summary:
     levels: Dict[str, Dict[str, float]]  # 0.1.0 shape: attempts, wins, fails, play_s, avg
     economy: List[CurrencyTotals]
     coverage: Dict[str, float]
+    gamedecon: str = ""          # the GameDecon version that wrote this analysis
 
 
 @dataclass

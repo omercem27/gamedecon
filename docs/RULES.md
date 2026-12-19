@@ -13,17 +13,40 @@ underscore are comments.
 - **Roles**: `win_screens`, `fail_screens`, `menu_screens`, `shop_screens`, `ad_screens`,
   `overlay_screens` (popups during a level), `continue_screens` (the "continue?" offer),
   `play_screens`. Roles are how GameDecon knows what a screen means.
-- **`counters`**: numbers to follow, each with a `box` and a `kind`: `currency` (its changes
-  become the economy), `timer` (`"format": "m:ss"`), `moves` or `other`. Numbers like 1,250,
-  1.250, 12.5K and 1M are understood, and letters that look like digits (O, I, S, B) are
-  repaired; a counter box that shows nothing but the letter "O" reads as 0. A currency that
-  counts up to a new value is one change; `"animation"` says which changes count:
-  `"up"` (default: rewards count up, spends are taken at once, so quick purchases in a row
-  stay separate), `"both"` (the game also counts spends down) or `"none"`.
+- **`counters`**: numbers to follow. Each counter has these keys:
+  - `name`, and `kind`: `currency` (its changes become the economy), `timer`, `moves` or
+    `other`.
+  - `box` (where the number is) and/or `pattern` (the text around it, with `{number}` where
+    the number is, for example `"^({number})\\s*/\\s*10$"` for "7 / 10"). A text in the box
+    that does not match the pattern at all is taken as something else passing through the
+    box, not as an unreadable counter.
+  - `boxes`: a box per screen, for a counter that sits somewhere else on some screens, for
+    example `{"start": [0.7, 0.08, 0.86, 0.13]}`; `box` is used on every other screen.
+  - `screens`: the screens where the counter is shown. Without it, GameDecon learns them from
+    the recording. Set it when another number sits in the same box on some screens (a refill
+    timer, a mini-game score).
+  - `suffixes`: the suffix letters the counter may show, matched as written. The default is
+    `"KMk"`, so "12.5K", "1M" and "12.5k" are read. A lower-case "m" is left out by default
+    because "24m" is usually minutes; a game that writes "1.5m" for millions sets `"KMkm"`.
+    `""` turns suffixes off.
+  - `decimals`: `true` to read "12.5" without a suffix (off by default, because a number
+    that lost its suffix looks the same).
+  - `format` for timers: `"m:ss"` or `"seconds"`.
+  - `animation` for currencies: `"up"` (default: rewards count up, spends are taken at once,
+    so quick purchases in a row stay separate), `"both"` (the game also counts spends down)
+    or `"none"`.
+  - `reset_screens` for currencies: this counter's prestige or rebirth screens (see below).
+
+  Numbers like 1,250, 1.250 and 1 250 are understood, and letters that look like digits
+  (O, I, S, B) are repaired. A box that shows nothing but the letter "O" reads as 0. "500 O"
+  is not read at all (the "O" is most likely a "0" of the same number). A value seen for at
+  most two sampling steps whose neighbours agree, or that lies far above or below both
+  neighbours, is taken as a misread.
 - **`difficulty`**: where the difficulty banner is and which texts mean which difficulty, for
   example `"labels": {"Hard": ["^HARD$"], "Very Hard": ["^VERY HARD$"]}`. The names are free:
   use the game's own words ("Medium") when it has other levels than Hard and Very Hard.
-  `default` (Normal unless set) is written when no banner is shown.
+  `default` (Normal unless set) is written when no banner is shown; `"default": ""` leaves
+  the cell empty instead.
 - **`boosters`**: each booster's icon box, count box and count pattern, the text shown when it
   is used (`overlay_text`), and its price if it costs coins.
 - **`blockers`**: each blocker's name and icon (one board cell, cut with `gamedecon frame
@@ -38,7 +61,11 @@ underscore are comments.
   blocker_count:NAME, cells:COLOUR, cleared_cells, counter_start:NAME, counter_end:NAME,
   counter_delta:NAME, manual (left empty for you).
 - **`reset_screens`**: screens where a currency is taken away without buying anything (a
-  prestige or rebirth). A fall there is labelled `reset` and not counted as spent.
+  prestige or rebirth). A fall seen on such a screen, or right after it, is labelled `reset`:
+  it is not counted as spent, and the summary shows it on its own line. Set it on a counter
+  to limit it to that counter (an energy counter is not reset by a prestige).
+- **`spike_max_ms`**: how long a misread may last and still be dropped (default two
+  sampling steps, at most one second).
 - **`settle_ms`**: how long a counter must hold a value before a new change starts (750).
 - **`game`** and **`author`**: shown on the cover page (or pass `--author "Your Name"`).
 

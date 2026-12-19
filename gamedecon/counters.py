@@ -5,8 +5,9 @@ text, the number in it, and a status that says why there is no number when there
 (not on this screen, unreadable, cut off at the edge of a region, too unsure). Then the
 series is cleaned, on times and never on line counts:
 
-* A spike is a value held for at most `spike_max_ms` whose neighbours on both sides agree
-  (OCR noise). Only spikes are removed; there is no median filter, because a median moves a
+* A spike is a value held for at most `spike_max_ms` (default two sampling steps, at most
+  one second) whose neighbours on both sides agree, or that lies far outside both
+  neighbours ("4520" between 171 and 432): OCR noise. Only spikes are removed; there is no median filter, because a median moves a
   real change one line early and the evidence frame would then show the old value.
 * For currencies, a count-up or count-down animation (changes in one direction less than
   `settle_ms` apart) becomes one change; the readings in between are marked "animating".
@@ -20,6 +21,7 @@ from typing import Dict, List, Optional, Sequence
 
 from .classify import texts_in_box
 from .model import CounterReading, Frame, Text
+from .numbers import fold_cyrillic_lookalikes
 from .rules import CounterRule, Rules
 
 # A counter is expected on a screen when it was read on at least this share of the lines of
@@ -55,12 +57,19 @@ def read_one(frame: Frame, rule: CounterRule, min_conf: float) -> CounterReading
     if frame.error:
         reading.status = "missing"
         return reading
-    inside = _sorted_texts(texts_in_box(frame.texts, rule.box))
+    box = rule.box_on(frame.screen)
+    inside = _sorted_texts(texts_in_box(frame.texts, box))
     if not inside:
         reading.status = "missing"
         return reading
     confident = [text for text in inside if text.conf >= min_conf]
     status = "low_confidence" if not confident else "unparsed"
+    if confident and rule.pattern is not None and not any(
+            rule.pattern.regex.search(fold_cyrillic_lookalikes(text.s)) for text in confident):
+        # Nothing in the box matches the counter's pattern at all: something else passes
+        # through the box (a sign in the game world), the counter is not shown here.
+        reading.status = "missing"
+        return reading
     reading.raw_text = " | ".join(text.s for text in inside)
     for text in confident:
         parsed = rule.parse(text.s)
@@ -75,7 +84,7 @@ def read_one(frame: Frame, rule: CounterRule, min_conf: float) -> CounterReading
         reading.resolution = parsed.resolution
         reading.status = parsed.status
         return reading
-    if _is_lone_zero(inside, confident, rule):
+    if box is not None and _is_lone_zero(inside, confident, rule):
         text = confident[0]
         reading.raw_text = text.s
         reading.raw_value = reading.value = 0
@@ -96,7 +105,7 @@ def _is_lone_zero(inside: Sequence[Text], confident: Sequence[Text], rule: Count
     Vision reads a "0" with nothing next to it as the letter "O", and a number needs at least
     one digit (see numbers.py). Only a counter's own box, with exactly that one text in it,
     is read as 0, and the reading is marked "repaired"."""
-    if rule.kind == "timer" or rule.box is None or len(inside) != 1 or len(confident) != 1:
+    if rule.kind == "timer" or len(inside) != 1 or len(confident) != 1:
         return False
     return confident[0].s.strip() in _LONE_ZERO_LETTERS and not confident[0].clipped
 
@@ -119,9 +128,10 @@ def visible_screens(rule: CounterRule, frames: Sequence[Frame],
 
 def mark_hidden(frames: Sequence[Frame], readings: Sequence[CounterReading],
                 screens: Sequence[str]) -> None:
-    """Readings on screens that do not show the counter become "hidden" and hold no value."""
+    """Readings on screens that do not show the counter become "hidden" and hold no value,
+    and so do readings on frames taken as an ad (an ad shows its own numbers)."""
     for frame, reading in zip(frames, readings):
-        if frame.screen not in screens:
+        if frame.screen not in screens or frame.assumed == "ad":
             reading.status = "hidden"
             reading.value = None
 
@@ -154,14 +164,32 @@ def _holds(readings: Sequence[CounterReading], durations: Dict[str, int]) -> Lis
     return holds
 
 
+# A short value this many times above both neighbours, or below both by this factor, is a
+# misread ("4520" between 171 and 432), not a balance.
+OUTLIER_FACTOR = 5
+SPIKE_MAX_STEPS = 2           # default spike length: two sampling steps ...
+SPIKE_MAX_DEFAULT_MS = 1000   # ... but never more than a second (at least one step)
+
+
+def default_spike_max_ms(step_ms: int) -> int:
+    return max(step_ms, min(SPIKE_MAX_STEPS * step_ms, SPIKE_MAX_DEFAULT_MS))
+
+
+def _far_outside(value: float, before: float, after: float) -> bool:
+    high, low = max(before, after), min(before, after)
+    return value > OUTLIER_FACTOR * high or (low > 0 and value * OUTLIER_FACTOR < low)
+
+
 def remove_spikes(holds: List[_Hold], spike_max_ms: int) -> List[_Hold]:
     """Drop holds that are short, lone deviations: OCR noise, not a real change."""
     kept: List[_Hold] = []
     for number, hold in enumerate(holds):
         before = kept[-1] if kept else None
         after = holds[number + 1] if number + 1 < len(holds) else None
-        is_spike = (before is not None and after is not None and before.value == after.value
-                    and hold.duration_ms <= spike_max_ms)
+        is_spike = (before is not None and after is not None
+                    and hold.duration_ms <= spike_max_ms
+                    and (before.value == after.value
+                         or _far_outside(hold.value, before.value, after.value)))
         if is_spike:
             for reading in hold.readings:
                 reading.status = "spike_removed"
@@ -174,6 +202,11 @@ def remove_spikes(holds: List[_Hold], spike_max_ms: int) -> List[_Hold]:
         else:
             kept.append(hold)
     return kept
+
+
+def _held_until_next_ms(hold: _Hold, following: _Hold) -> int:
+    """From the first reading of a value to the first reading of the next one."""
+    return following.readings[0].frame.session_ms - hold.readings[0].frame.session_ms
 
 
 def changes_from_holds(counter: str, holds: Sequence[_Hold], animation: str, settle_ms: int
@@ -189,9 +222,11 @@ def changes_from_holds(counter: str, holds: Sequence[_Hold], animation: str, set
         start = number
         direction = holds[number].value > holds[number - 1].value
         animates = animation == "both" or (animation == "up" and direction)
-        # An animation: the value keeps moving the same way and does not stay put.
+        # An animation: the value keeps moving the same way and does not stay put. How long
+        # a value stayed is measured on the clock, up to the next value: a value read once and
+        # then hidden for 12 s did stay put, it only was not seen.
         while (animates and number + 1 < len(holds)
-               and holds[number].duration_ms < settle_ms
+               and _held_until_next_ms(holds[number], holds[number + 1]) < settle_ms
                and (holds[number + 1].value > holds[number].value) == direction):
             number += 1
         before_hold = holds[start - 1]
@@ -226,7 +261,8 @@ def counter_changes(readings: Dict[str, List[CounterReading]], frames: Sequence[
     durations = {frame.file + frame.video: frame.duration_ms for frame in frames}
     steps = [frame.duration_ms for frame in frames if frame.duration_ms > 0]
     step_ms = Counter(steps).most_common(1)[0][0] if steps else 0
-    spike_max_ms = rules.spike_max_ms if rules.spike_max_ms is not None else step_ms
+    spike_max_ms = (rules.spike_max_ms if rules.spike_max_ms is not None
+                    else default_spike_max_ms(step_ms))
     animations = {rule.name: rule.animation if rule.kind == "currency" else "none"
                   for rule in rules.counters_to_read()}
     result: Dict[str, List[Change]] = defaultdict(list)

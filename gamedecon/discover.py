@@ -21,7 +21,9 @@ import json
 import os
 import re
 import statistics
+import unicodedata
 from collections import Counter, defaultdict
+from difflib import SequenceMatcher
 from dataclasses import asdict, dataclass, field
 from typing import Dict, List, Optional, Sequence, Tuple
 
@@ -37,6 +39,11 @@ TIMER_TICK_MS = (700, 1300)  # a timer changes once a second of play
 LEVEL_MAX_STEP = 3           # a level number goes up by 1 (2-3 when a level shows no label)
 MIN_TEXT_LENGTH = 2          # single characters are almost always icons read as letters
 DIGITS = re.compile(r"\d+")
+MOVING_SPREAD = 0.05         # a text whose centre moves more than this is in the game world
+SAME_PLACE_SHARE = 0.5       # a number field on this share of a text's lines is part of it
+SIMILAR_TEXT = 0.8           # texts this alike at the same place are misreads of one text
+MIN_SCREEN_SECONDS = 1.0     # shorter screen candidates are left out of the list
+MAX_SCREEN_CANDIDATES = 40   # the longest candidates are listed, and every one with a role
 # Generic words of difficulty banners; their texts become difficulty labels, not screens.
 DIFFICULTY_WORDS = ("hard", "very hard", "super hard", "extreme", "insane", "expert")
 
@@ -262,6 +269,8 @@ def discover(scan: ScanData, max_groups: int = MAX_TEXT_GROUPS) -> Discovery:
                 group.kind = "number"
         elif group.share > HUD_SHARE:
             group.kind = "hud"
+        elif _moves(collector.boxes[key]):
+            group.kind = "moving"
         elif key.strip().lower() in DIFFICULTY_WORDS:
             group.kind = "difficulty"
         groups.append(group)
@@ -285,6 +294,30 @@ def _overlaps(first: Sequence[float], second: Sequence[float]) -> bool:
     return width * height > 0.5 * smaller
 
 
+def _moves(boxes: Sequence[Tuple[float, float, float, float]]) -> bool:
+    """True for a text whose place changes from frame to frame: a sign in the game world,
+    not part of a screen."""
+    if len(boxes) < 3:
+        return False
+    xs = [box[0] + box[2] / 2 for box in boxes]
+    ys = [box[1] + box[3] / 2 for box in boxes]
+    return max(statistics.pstdev(xs), statistics.pstdev(ys)) > MOVING_SPREAD
+
+
+def _folded(text: str) -> str:
+    """Lower case without accents, for comparing misreads ("Reklamlärn" ~ "Reklamlarin")."""
+    decomposed = unicodedata.normalize("NFKD", text.lower())
+    return "".join(character for character in decomposed if not unicodedata.combining(character))
+
+
+def _alike(first: "TextGroup", second: "TextGroup") -> bool:
+    """Two texts at the same place that differ by a few letters: one text, misread."""
+    if not _overlaps(first.box, second.box):
+        return False
+    return SequenceMatcher(None, _folded(first.pattern),
+                           _folded(second.pattern)).ratio() >= SIMILAR_TEXT
+
+
 def _role_hint(texts: Sequence[str]) -> str:
     joined = " %s " % " ".join(texts).lower()
     for role, words in ROLE_HINTS:
@@ -296,9 +329,29 @@ def _role_hint(texts: Sequence[str]) -> str:
 def _screen_candidates(collector: _Collector, groups: Sequence[TextGroup],
                        numbers: Sequence[NumberField]) -> List[ScreenCandidate]:
     """Static, non-HUD texts that appear together, as screen candidates."""
-    number_boxes = [field_.box for field_ in numbers]
-    static = [group for group in groups if group.kind == "static"
-              and not any(_overlaps(group.box, box) for box in number_boxes)]
+    def part_of_number(group: TextGroup) -> bool:
+        # The words next to a number ("Coins" in "Coins 1250") are part of that number field:
+        # same place, same frames. A banner that a number elsewhere sometimes overlaps is not.
+        lines = set(collector.lines[group.pattern])
+        for field_ in numbers:
+            if _overlaps(group.box, field_.box):
+                shared = len(lines & set(collector.lines[field_.key]))
+                if shared >= SAME_PLACE_SHARE * max(1, len(lines)):
+                    return True
+        return False
+
+    static: List[TextGroup] = []
+    variants: Dict[str, List[str]] = defaultdict(list)
+    for group in sorted((group for group in groups if group.kind == "static"),
+                        key=lambda group: -group.seconds):
+        if part_of_number(group):
+            continue
+        same = next((kept for kept in static if _alike(kept, group)), None)
+        if same is not None:
+            variants[same.pattern].append(group.pattern)
+            same.seconds = round(same.seconds + group.seconds, 2)
+            continue
+        static.append(group)
     line_sets = {group.pattern: set(collector.lines[group.pattern]) for group in static}
     level_lines = set()
     for field_ in numbers:
@@ -322,6 +375,8 @@ def _screen_candidates(collector: _Collector, groups: Sequence[TextGroup],
                 members.append(other)
                 used.add(other.pattern)
         texts = [member.pattern for member in members]
+        for member in members:
+            texts += variants.get(member.pattern, [])
         role = _role_hint(texts)
         base = ROLE_SCREEN_NAMES.get(role, "screen")
         names[base] += 1
@@ -334,7 +389,13 @@ def _screen_candidates(collector: _Collector, groups: Sequence[TextGroup],
             shows_level_label=len(lines & level_lines) > len(lines) / 2,
             example_frame=group.example_frame, example_video=group.example_video,
             example_ms=group.example_ms))
-    return candidates
+    candidates = [candidate for candidate in candidates
+                  if candidate.seconds >= MIN_SCREEN_SECONDS or candidate.role_hint]
+    candidates.sort(key=lambda candidate: -candidate.seconds)
+    named = [candidate for candidate in candidates if candidate.role_hint]
+    unnamed = [candidate for candidate in candidates if not candidate.role_hint]
+    kept = named + unnamed[:max(0, MAX_SCREEN_CANDIDATES - len(named))]
+    return sorted(kept, key=lambda candidate: -candidate.seconds)
 
 
 # --- The draft rules ----------------------------------------------------------------------
@@ -389,7 +450,7 @@ def draft_rules(found: Discovery, game: str = "") -> Dict[str, object]:
     for field_ in found.numbers:
         if field_.kind not in ("currency", "timer"):
             continue
-        name = (field_.label.lower().replace(" ", "_") or field_.kind)
+        name = re.sub(r"[^a-z0-9]+", "_", _folded(field_.label)).strip("_") or field_.kind
         names[name] += 1
         if names[name] > 1:
             name = "%s_%d" % (name, names[name])
