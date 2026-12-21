@@ -185,3 +185,40 @@ class MissingPackageTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SummaryNumbersTest(unittest.TestCase):
+    """B01, B02, B04, B11 from a rewarded-app recording."""
+
+    def test_cents_are_shown_as_cents(self):
+        from gamedecon.report import _money
+        self.assertEqual([_money(v) for v in (1.05, 1.15, 2.0, 1250, 12.5, None)],
+                         ["1.05", "1.15", "2", "1250", "12.5", "-"])
+
+    def test_recognised_screens_without_a_role_are_not_unrecognised(self):
+        from helpers import RULES_CONFIG, make_rules, timeline_of
+        from gamedecon.summary import time_split
+        screens = RULES_CONFIG["screens"] + [
+            {"name": "bonus_room", "text": ["^BONUS$"], "box": [0.0, 0.3, 1.0, 0.7]}]
+        rules = make_rules(screens=screens)
+        _, _, timeline = timeline_of([(60, ["BONUS"]), (10, ["???"])], rules=rules)
+        split = time_split(timeline, rules.default)
+        self.assertEqual((split.other, split.unrecognised), (70.0, 10.0))
+
+    def test_ad_screens_in_a_row_are_one_ad_view(self):
+        from helpers import RULES_CONFIG, make_rules, timeline_of
+        from gamedecon.summary import ad_views
+        screens = RULES_CONFIG["screens"] + [
+            {"name": "ad_endcard", "text": ["^INSTALL$"], "box": [0.0, 0.3, 1.0, 0.7]}]
+        rules = make_rules(screens=screens, ad_screens=["ad", "ad_endcard"])
+        _, _, timeline = timeline_of([(30, ["Level 1"]), (20, ["ADVERTISEMENT"]), (2, ["???"]),
+                                      (3, ["INSTALL"]), (30, ["Level 1"]),
+                                      (15, ["ADVERTISEMENT"])], rules=rules)
+        self.assertEqual(ad_views(timeline, rules.default), 2)
+
+    def test_a_clock_with_unit_letters_is_read_only_when_chosen(self):
+        from gamedecon.numbers import parse_timer
+        self.assertEqual(parse_timer("0h:14m:30s", timer_format="h:m:s").value, 870)
+        self.assertEqual(parse_timer("Oh:4m:2s", timer_format="h:m:s").value, 242)
+        self.assertEqual(parse_timer("1h:2m:3s", timer_format="h:m:s").value, 3723)
+        self.assertIsNone(parse_timer("0h:14m:30s", timer_format="m:ss").value)

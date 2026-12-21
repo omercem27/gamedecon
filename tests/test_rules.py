@@ -104,3 +104,17 @@ class RulesTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RulesDocsTest(unittest.TestCase):
+    def test_every_top_level_key_is_documented(self):
+        # B09: RULES.md is the reference the skill points to "for every key".
+        from gamedecon.rules import _TOP_KEYS
+        with open(os.path.join(ROOT, "docs", "RULES.md"), encoding="utf-8") as handle:
+            text = handle.read()
+        self.assertEqual([key for key in _TOP_KEYS if "`%s`" % key not in text], [])
+
+    def test_two_screen_rules_with_one_name_are_noted(self):
+        screens = RULES_CONFIG["screens"] + [
+            {"name": "shop", "text": ["^STORE$"], "box": [0.0, 0.3, 1.0, 0.7]}]
+        self.assertIn('share the name "shop"', " ".join(make_rules(screens=screens).warnings))

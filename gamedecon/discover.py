@@ -44,6 +44,11 @@ SAME_PLACE_SHARE = 0.5       # a number field on this share of a text's lines is
 SIMILAR_TEXT = 0.8           # texts this alike at the same place are misreads of one text
 MIN_SCREEN_SECONDS = 1.0     # shorter screen candidates are left out of the list
 MAX_SCREEN_CANDIDATES = 40   # the longest candidates are listed, and every one with a role
+MAX_NUMBER_FIELDS = 30       # the longest-shown number fields are listed (and drafted)
+MIN_NUMBER_SECONDS = 2.0     # a number field shown for less than this is noise
+# An e-mail address on screen is personal data, never part of a game's rules: such texts are
+# not collected at all, so they appear in no report and no draft.
+EMAIL = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+")
 # Generic words of difficulty banners; their texts become difficulty labels, not screens.
 DIFFICULTY_WORDS = ("hard", "very hard", "super hard", "extreme", "insane", "expert")
 
@@ -172,7 +177,7 @@ class _Collector:
         for number, frame in enumerate(self.frames):
             seen = set()
             for text in frame.texts:
-                if text.conf < 0.3 or not text.s.strip():
+                if text.conf < 0.3 or not text.s.strip() or EMAIL.search(text.s):
                     continue
                 key = text_key(text)
                 if key in seen:
@@ -277,6 +282,7 @@ def discover(scan: ScanData, max_groups: int = MAX_TEXT_GROUPS) -> Discovery:
             group.kind = "difficulty"
         groups.append(group)
     groups.sort(key=lambda group: -group.seconds)
+    numbers = _main_numbers(numbers)
     screens = _screen_candidates(collector, groups, numbers)
     empty = sum(frame.duration_ms for frame in frames if not frame.texts) / float(total_ms)
     return Discovery(videos=[video.name for video in scan.videos],
@@ -302,6 +308,23 @@ def _is_difficulty(text: str) -> bool:
     if words and words[-1] == "level":
         words = words[:-1]
     return " ".join(words) in DIFFICULTY_WORDS
+
+
+def _main_numbers(numbers: Sequence[NumberField]) -> List[NumberField]:
+    """The number fields worth a counter: shown long enough, misread variants of one field
+    at one place merged (the longest kept), at most MAX_NUMBER_FIELDS."""
+    kept: List[NumberField] = []
+    for field_ in sorted(numbers, key=lambda field_: -field_.seconds):
+        if field_.seconds < MIN_NUMBER_SECONDS and field_.kind not in ("level", "timer"):
+            continue
+        same = next((other for other in kept if _overlaps(other.box, field_.box) and
+                     SequenceMatcher(None, _folded(other.pattern),
+                                     _folded(field_.pattern)).ratio() >= SIMILAR_TEXT), None)
+        if same is not None:
+            same.seconds = round(same.seconds + field_.seconds, 2)
+            continue
+        kept.append(field_)
+    return kept[:MAX_NUMBER_FIELDS]
 
 
 def _moves(boxes: Sequence[Tuple[float, float, float, float]]) -> bool:

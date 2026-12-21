@@ -219,6 +219,45 @@ def _held_until_next_ms(hold: _Hold, following: _Hold) -> int:
     return following.readings[0].frame.session_ms - hold.readings[0].frame.session_ms
 
 
+# A page that shows a balance may first show the balance of its last visit for a moment.
+STALE_GAP_MS = 1000      # the counter was not seen for at least this long before ...
+STALE_MAX_MS = 1500      # ... and the old value shows for at most this long
+
+
+def remove_stale(holds: List[_Hold]) -> List[_Hold]:
+    """Drop an old balance shown for a moment when a screen opens.
+
+    Narrow on purpose, so no real spend is lost: the value must come right after the counter
+    was hidden, last at most STALE_MAX_MS, dip below the balances on both sides while the
+    balance goes on rising (a reset or a spend never does that), and be exactly a balance read
+    earlier in the session (not the one just before)."""
+    kept: List[_Hold] = []
+    seen: set = set()
+    for number, hold in enumerate(holds):
+        before = kept[-1] if kept else None
+        after = holds[number + 1] if number + 1 < len(holds) else None
+        stale = (before is not None and after is not None
+                 and hold.readings[0].frame.session_ms - before.readings[-1].frame.session_ms
+                 >= STALE_GAP_MS
+                 and hold.duration_ms <= STALE_MAX_MS
+                 and hold.value < before.value < after.value
+                 and hold.value in seen)
+        if stale:
+            for reading in hold.readings:
+                reading.status = "stale"
+                reading.value = before.value
+            before.readings += hold.readings
+            continue
+        if kept:
+            seen.add(kept[-1].value)
+        if before is not None and before.value == hold.value:
+            before.readings += hold.readings
+            before.duration_ms += hold.duration_ms
+        else:
+            kept.append(hold)
+    return kept
+
+
 def changes_from_holds(counter: str, holds: Sequence[_Hold], animation: str, settle_ms: int
                        ) -> List[Change]:
     """Turn holds into changes; for currencies, merge count-up/down animations.
@@ -278,6 +317,8 @@ def counter_changes(readings: Dict[str, List[CounterReading]], frames: Sequence[
     result: Dict[str, List[Change]] = defaultdict(list)
     for name, series in readings.items():
         holds = remove_spikes(_holds(series, durations), spike_max_ms)
+        if animations.get(name) != "none":       # currencies only
+            holds = remove_stale(holds)
         result[name] = changes_from_holds(name, holds, animations.get(name, "none"),
                                           rules.settle_ms)
     return dict(result)

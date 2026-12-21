@@ -57,17 +57,23 @@ def _money(value: object) -> str:
     if value is None:
         return "-"
     number = float(value)  # type: ignore[arg-type]
-    return "%d" % number if number.is_integer() else "%.1f" % number
+    if number.is_integer():
+        return "%d" % number
+    # Cents stay cents ($1.05 is not 1.1); a float's last-digit noise is dropped.
+    return ("%.2f" % number).rstrip("0").rstrip(".")
 
 
 def _time_section(summary: Summary) -> List[str]:
     split = summary.time_split
-    session = sum(dataclasses.astuple(split)) or 1.0
+    session = sum(split.parts()) or 1.0
     lines = ["## Where the time went", "", "| Part | Seconds | Share |", "|---|---:|---:|"]
     for label, seconds in (("Playing", split.play), ("Menus", split.menus), ("Shop", split.shop),
                            ("Ads", split.ads), ("Result screens", split.results),
-                           ("Popups and offers", split.overlays), ("Unrecognised", split.other)):
+                           ("Popups and offers", split.overlays),
+                           ("Other screens", round(split.other - split.unrecognised, 1)),
+                           ("Unrecognised", split.unrecognised)):
         lines.append("| %s | %.1f | %.0f%% |" % (label, seconds, 100 * seconds / session))
+    lines += ["", "Ads watched: %d (ad screens in a row count as one ad)." % summary.ad_views]
     lines += ["", "| Screen | Seconds | Share |", "|---|---:|---:|"]
     for screen, seconds in summary.screen_seconds.items():
         lines.append("| %s | %.1f | %.0f%% |" % (screen, seconds,

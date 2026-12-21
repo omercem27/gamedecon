@@ -140,6 +140,21 @@ def _win_before(change: Change, context: _Context) -> Optional[ScreenRun]:
     return None
 
 
+# A rise seen this soon after the end of an ad is that ad's reward (a short "bonus" popup may
+# come between). Later, after play or menus, it may come from anything.
+AD_REWARD_WINDOW_MS = 5000
+
+
+def _from_ad(role: str, between: Sequence[ScreenRun], moment_ms: int) -> bool:
+    """A rise is an ad reward when it shows on an ad or within AD_REWARD_WINDOW_MS after one.
+    When the counter was hidden across an ad and then play or menus for longer, the rise may
+    come from any of them: it is not called an ad reward."""
+    if role == "ad":
+        return True
+    ads = [run for run in between if run.role == "ad"]
+    return bool(ads) and moment_ms - ads[-1].end.session_ms <= AD_REWARD_WINDOW_MS
+
+
 # Changes that are neither earned nor spent: a jump between two recording files, and a
 # reset (prestige) that takes the currency away without buying anything.
 NOT_EARNED_OR_SPENT = ("between_recordings", "reset")
@@ -170,7 +185,7 @@ def label_change(change: Change, uses: Sequence[BoosterUse], context: _Context) 
         if inside:
             return "in_level_spend"
         return "spend"
-    if role == "ad" or any(run.role == "ad" for run in between):
+    if _from_ad(role, between, change.first.frame.session_ms):
         return "ad_reward"
     if role == "win" or (any(run.role == "win" for run in between)
                          and context.role_of(change.previous) != "win"):
@@ -194,6 +209,10 @@ def _judge(event: CounterEvent, change: Change, context: _Context) -> None:
         event.flag("the counter was not visible for %.1f s before this change; several changes "
                    "may be combined" % (event.hidden_ms / 1000.0),
                    "low" if len(roles) > 1 else "medium")
+    between = context.runs_between(change.previous, change.first)
+    if event.label in ("gain", "level_reward") and any(run.role == "ad" for run in between):
+        event.flag("the counter was hidden across an ad and other screens; the change may come "
+                   "from either", "medium")
     if change.resolution > 1:
         event.flag("balance shown rounded to the nearest %g" % change.resolution, "low")
     if event.label == "between_recordings":
@@ -222,7 +241,9 @@ def build_events(readings: Dict[str, List[CounterReading]], frames: Sequence[Fra
                 attempt = _attempt_of_win(_last_win(change, context), context)
             event = CounterEvent(
                 counter=name, frame=change.first.frame, settled=change.settled.frame,
-                delta=change.after - change.before, before=change.before, after=change.after,
+                # Rounded so that 1.15 - 1.05 is 0.1, not 0.09999999999999987.
+                delta=round(change.after - change.before, 9), before=change.before,
+                after=change.after,
                 screen=context.screen_of(change.first), level=attempt.level if attempt else None,
                 attempt_index=attempt.index if attempt else None, label=label,
                 previous=change.previous.frame)
@@ -248,7 +269,8 @@ def currency_totals(events: Sequence[CounterEvent], readings: Dict[str, List[Cou
                     timeline: Timeline, rules: Rules) -> List[CurrencyTotals]:
     """The brief's economy numbers per currency: earned, spent, per level, per fail, per
     continue and per minute of play. Changes between recording files count in no total."""
-    play_ms = sum(attempt.play_ms for attempt in timeline.attempts)
+    play_ms = sum(attempt.play_ms for attempt in timeline.attempts) or sum(
+        run.duration_ms for run in timeline.runs if run.role == "play")
     failed = {attempt.index for attempt in timeline.attempts if attempt.result == "fail"}
     totals = []
     for rule in rules.counters:
@@ -267,15 +289,19 @@ def currency_totals(events: Sequence[CounterEvent], readings: Dict[str, List[Cou
                     earned_by_level[key] = earned_by_level.get(key, 0) + event.delta
             else:
                 spent_by_label[event.label] = spent_by_label.get(event.label, 0) - event.delta
-        earned = sum(earned_by_label.values())
-        spent = sum(spent_by_label.values())
+        earned = round(sum(earned_by_label.values()), 9)
+        spent = round(sum(spent_by_label.values()), 9)
+        earned_by_label = {label: round(amount, 9) for label, amount in earned_by_label.items()}
+        spent_by_label = {label: round(amount, 9) for label, amount in spent_by_label.items()}
+        earned_by_level = {level: round(amount, 9) for level, amount in earned_by_level.items()}
         spent_in_fails = sum(-event.delta for event in mine
                              if event.delta < 0 and event.attempt_index in failed)
         continues = [-event.delta for event in mine if event.label == "continue"]
         start, end = _first_and_last(readings.get(rule.name, []))
         others = [event for event in events if event.counter == rule.name]
-        reset = sum(-event.delta for event in others if event.label == "reset")
-        between = sum(event.delta for event in others if event.label == "between_recordings")
+        reset = round(sum(-event.delta for event in others if event.label == "reset"), 9)
+        between = round(sum(event.delta for event in others
+                            if event.label == "between_recordings"), 9)
         totals.append(CurrencyTotals(
             counter=rule.name, earned=earned, spent=spent, start_balance=start, end_balance=end,
             earned_by_level=earned_by_level, earned_by_label=earned_by_label,

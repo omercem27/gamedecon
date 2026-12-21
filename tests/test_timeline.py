@@ -87,6 +87,26 @@ class TimelineTest(unittest.TestCase):
         self.assertEqual(timeline.attempts[0].confidence, "medium")
 
 
+class NoLevelsTest(unittest.TestCase):
+    def test_a_game_without_levels_has_play_time_but_no_attempts(self):
+        # B03: a hub app whose games are play screens; without "none" every game session
+        # became "level 1, try N".
+        from helpers import RULES_CONFIG, make_rules
+        screens = RULES_CONFIG["screens"] + [
+            {"name": "game", "text": ["^SCORE$"], "box": [0.0, 0.3, 1.0, 0.7]}]
+        rules = make_rules(level={"none": True}, screens=screens, play_screens=["game"])
+        steps = [(5, ["PLAY"]), (60, ["SCORE"]), (5, ["PLAY"]), (30, ["SCORE"])]
+        _, _, timeline = timeline_of(steps, rules=rules)
+        self.assertEqual(timeline.attempts, [])
+        play = sum(run.duration_ms for run in timeline.runs if run.role == "play")
+        self.assertEqual(play, 90000)
+
+    def test_without_the_setting_the_same_recording_still_has_attempts(self):
+        steps = [(5, ["PLAY"]), (60, ["Level 1"]), (5, ["PLAY"]), (30, ["Level 1"])]
+        _, _, timeline = timeline_of(steps)
+        self.assertEqual(len(timeline.attempts), 2)
+
+
 class ResultShownAgainTest(unittest.TestCase):
     def test_a_result_shown_again_after_unrecognised_screens_is_the_same_result(self):
         # GD-02: win, 20 s of an ad that no rule names, the same win again, then level 2.

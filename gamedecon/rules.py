@@ -105,7 +105,7 @@ _TOP_KEYS = (
     "regions", "counters", "difficulty", "boosters", "blockers", "tutorial", "board",
     "level_metrics", "level_metrics_title", "audio", "reset_screens",
 )
-_LEVEL_KEYS = ("pattern", "box", "first_level")
+_LEVEL_KEYS = ("pattern", "box", "first_level", "none")
 _SCREEN_KEYS = ("name", "text", "box", "only_without_level", "all")
 _REGION_KEYS = ("name", "box")
 _COUNTER_KEYS = ("name", "box", "kind", "pattern", "format", "decimals", "suffixes", "screens",
@@ -181,6 +181,9 @@ class LevelRule:
     pattern: Optional[TextPattern] = None  # its first group captures the number
     box: Optional[Box] = None
     first_level: int = DEFAULT_FIRST_LEVEL  # used when levels have to be counted
+    # The game has no levels at all (a hub or rewarded app): play screens count as play time,
+    # but no attempts and no level rows are made. Only when the rules say so.
+    none: bool = False
 
 
 @dataclass
@@ -944,9 +947,14 @@ def _load_level(top: _Section, problems: _Problems) -> LevelRule:
     if not top.has("level"):
         return LevelRule()
     section = _Section(top.values["level"], '"level"', _LEVEL_KEYS, problems)
-    return LevelRule(pattern=section.pattern("pattern", group_example=_LEVEL_PATTERN_EXAMPLE),
+    rule = LevelRule(pattern=section.pattern("pattern", group_example=_LEVEL_PATTERN_EXAMPLE),
                      box=section.box("box"),
-                     first_level=section.integer("first_level", DEFAULT_FIRST_LEVEL))
+                     first_level=section.integer("first_level", DEFAULT_FIRST_LEVEL),
+                     none=section.boolean("none"))
+    if rule.none and (rule.pattern is not None or section.has("first_level")):
+        section.warn('"none": true means the game has no levels; "pattern" and "first_level" '
+                     'are not used.')
+    return rule
 
 
 def _load_screens(top: _Section, problems: _Problems) -> List[ScreenRule]:
@@ -961,6 +969,11 @@ def _load_screens(top: _Section, problems: _Problems) -> List[ScreenRule]:
         if section.values.get("text", []) == []:
             section.warn('it has no "text" patterns, so it can never match.')
         screens.append(rule)
+    names = [screen.name for screen in screens]
+    for name in sorted({name for name in names if names.count(name) > 1}):
+        problems.warn('"screens"', '%d screen rules share the name "%s". That is right for '
+                      'one screen recognised in two ways (two boxes, two texts); if not, '
+                      'check the spelling.' % (names.count(name), name))
     return screens
 
 

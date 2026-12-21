@@ -11,13 +11,42 @@ TIME_SPLIT_ROLES = {"play": "play", "menu": "menus", "shop": "shop", "ad": "ads"
                     "continue": "overlays", "other": "other"}
 
 
-def time_split(timeline: Timeline) -> TimeSplit:
-    """Seconds of the session by role: playing, menus, shop, ads, results, overlays, other."""
+def time_split(timeline: Timeline, unmatched_screen: str = "") -> TimeSplit:
+    """Seconds of the session by role: playing, menus, shop, ads, results, overlays, other;
+    and, inside other, the time that matched no screen rule at all."""
     seconds: Dict[str, float] = Counter()
+    unrecognised = 0.0
     for run in timeline.runs:
         seconds[TIME_SPLIT_ROLES.get(run.role, "other")] += run.duration_ms / 1000.0
-    return TimeSplit(**{field: round(seconds[field], 1) for field in
-                        ("play", "menus", "shop", "ads", "results", "overlays", "other")})
+        if run.screen == unmatched_screen:
+            unrecognised += run.duration_ms / 1000.0
+    split = TimeSplit(**{field: round(seconds[field], 1) for field in
+                         ("play", "menus", "shop", "ads", "results", "overlays", "other")})
+    split.unrecognised = round(unrecognised, 1)
+    return split
+
+
+# Ad screens this close together, with only unrecognised screens between, are one ad view
+# (a video, its end card and the store page of one ad).
+AD_VIEW_GAP_MS = 3000
+
+
+def ad_views(timeline: Timeline, unmatched_screen: str = "") -> int:
+    """How many ads were watched: consecutive ad runs are one view, also across up to
+    AD_VIEW_GAP_MS of unrecognised screens; any other screen ends the view."""
+    views = 0
+    open_view = False
+    gap_ms = 0
+    for run in timeline.runs:
+        if run.role == "ad":
+            if not open_view or gap_ms > AD_VIEW_GAP_MS:
+                views += 1
+            open_view, gap_ms = True, 0
+        elif open_view and run.screen == unmatched_screen:
+            gap_ms += run.duration_ms
+        else:
+            open_view = False
+    return views
 
 
 def level_summary(timeline: Timeline) -> Dict[str, Dict[str, float]]:
@@ -37,7 +66,8 @@ def level_summary(timeline: Timeline) -> Dict[str, Dict[str, float]]:
 
 
 def build_summary(analysis_id: str, scan: ScanData, timeline: Timeline,
-                  economy: Sequence[CurrencyTotals], coverage: Coverage) -> Summary:
+                  economy: Sequence[CurrencyTotals], coverage: Coverage,
+                  unmatched_screen: str = "") -> Summary:
     """Session totals, the time split, results, per-level numbers, economy and coverage."""
     screen_ms: Dict[str, int] = Counter()
     for run in timeline.runs:
@@ -52,7 +82,8 @@ def build_summary(analysis_id: str, scan: ScanData, timeline: Timeline,
         session_seconds=round(sum(video.duration_ms for video in scan.videos) / 1000.0, 1),
         screen_seconds=OrderedDict((screen, round(ms / 1000.0, 1)) for screen, ms in ordered),
         screen_share=OrderedDict((screen, round(ms / float(total), 3)) for screen, ms in ordered),
-        time_split=time_split(timeline), attempts=len(timeline.attempts),
+        ad_views=ad_views(timeline, unmatched_screen),
+        time_split=time_split(timeline, unmatched_screen), attempts=len(timeline.attempts),
         wins=results["win"], fails=results["fail"], unknown=results["unknown"],
         open=results["open"],
         win_rate=round(results["win"] / float(decided), 3) if decided else None,

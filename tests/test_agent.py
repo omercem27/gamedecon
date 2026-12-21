@@ -13,7 +13,7 @@ from helpers import RULES_CONFIG, load_script, write_ocr
 from gamedecon.agent import (AgentError, Message, Model, OllamaModel, extract_rules, make_model,
                             run_agent)
 from gamedecon.assess import assess
-from gamedecon.discover import discover, draft_rules
+from gamedecon.discover import discover, discovery_report, draft_rules
 from gamedecon.rules import parse_rules
 
 try:
@@ -263,3 +263,23 @@ class DiscoverDraftTest(unittest.TestCase):
         found = discover(self.scan())
         banners = sorted(group.pattern for group in found.texts if group.kind == "difficulty")
         self.assertEqual(banners, ["Hard Level!", "Super Hard!"])
+
+
+class DiscoverPrivacyTest(unittest.TestCase):
+    def test_an_email_address_on_screen_never_reaches_the_draft(self):
+        # B08: a store sheet shows the account address.
+        steps = [(10, ["Account: someone@example.com"]), (5, ["Level 1"]),
+                 (2, ["LEVEL COMPLETE!"])]
+        found = discover(load_script(steps))
+        draft = json.dumps(draft_rules(found)) + discovery_report(found)
+        self.assertNotIn("@", draft)
+
+    def test_misread_variants_of_one_number_field_are_one_field(self):
+        # B10: "Complete in # days to Qualify" read in many spellings became many counters.
+        steps = []
+        for day, spelling in enumerate(("Complete in %d days to Qualify",
+                                        "Complete in %d days to Qualfy",
+                                        "Cornplete in %d days to Qualify") * 3):
+            steps += [(3, [spelling % (day + 2)]), (1, ["PLAY"])]
+        found = discover(load_script(steps))
+        self.assertEqual(len([n for n in found.numbers if "days" in n.pattern]), 1)

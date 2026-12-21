@@ -182,8 +182,8 @@ def _compare_levels(reference: Analysis, candidate: Analysis, tolerance: int) ->
 
 def _compare_time_split(reference: Analysis, candidate: Analysis, tolerance: int) -> List[str]:
     runs = Counter(run.role for run in reference.timeline.runs)
-    ref_split = reference.summary.time_split.__dict__
-    can_split = candidate.summary.time_split.__dict__
+    ref_split = dict(reference.summary.time_split.__dict__)
+    can_split = dict(candidate.summary.time_split.__dict__)
     differences = []
     allowed_s = tolerance * (max(runs.values()) + 1 if runs else 1) / 1000.0
     for part, seconds in ref_split.items():

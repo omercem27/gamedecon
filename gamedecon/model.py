@@ -35,7 +35,7 @@ DIFFICULTIES = ("Normal", "Hard", "Very Hard")
 
 # Every status a counter reading can have (see CounterReading.status).
 READING_STATUSES = ("ok", "repaired", "missing", "hidden", "unparsed", "clipped",
-                    "low_confidence", "spike_removed", "animating", "suspect")
+                    "low_confidence", "spike_removed", "stale", "animating", "suspect")
 
 # Coverage items: how serious, and the fixed vocabulary of kinds.
 SEVERITIES = ("info", "warning", "problem")
@@ -474,7 +474,13 @@ class TimeSplit:
     ads: float
     results: float
     overlays: float
-    other: float
+    other: float                       # every screen with no role, recognised or not ...
+    unrecognised: float = 0.0          # ... of which this matched no screen rule at all
+
+    def parts(self) -> List[float]:
+        """The parts that add up to the session (unrecognised is inside other)."""
+        return [self.play, self.menus, self.shop, self.ads, self.results, self.overlays,
+                self.other]
 
 
 @dataclass
@@ -516,6 +522,7 @@ class Summary:
     economy: List[CurrencyTotals]
     coverage: Dict[str, float]
     gamedecon: str = ""          # the GameDecon version that wrote this analysis
+    ad_views: int = 0            # ads watched: runs of ad screens, short gaps joined
 
 
 @dataclass

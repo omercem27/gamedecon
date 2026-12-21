@@ -613,7 +613,8 @@ def analyze(out_dir: str, rules_path: str, author: str = "", ocr_path: str = "",
                                                 "or pass --author \"Your Name\"."))
     coverage = build_coverage(scan, timeline, readings, events, worker.items, rules)
     summary = build_summary(analysis_id(ocr_path, rules_path), scan, timeline,
-                            currency_totals(events, readings, timeline, rules), coverage)
+                            currency_totals(events, readings, timeline, rules), coverage,
+                            unmatched_screen=rules.default)
     analysis = Analysis(videos=scan.videos, frames=scan.frames, timeline=timeline,
                         readings=readings, events=events, levels=levels, blockers=blockers,
                         boosters=boosters, metric_columns=columns, coverage=coverage,

@@ -136,7 +136,9 @@ truth file agree on them. Every timeline rule (T1-T8) has a unit test in
      to the attempt of the offer);
   4. a drop on a shop screen -> `purchase`;
   5. any other drop inside an attempt -> `in_level_spend`;
-  6. a rise on an ad screen, or with an ad run between `previous` and `frame` -> `ad_reward`;
+  6. a rise on an ad screen, or seen within 5 s after the end of an ad run (a short bonus popup
+     may come between) -> `ad_reward`. A rise after an ad and then longer play or menus is not
+     called an ad reward: it is `gain` (or `level_reward`) with a note that it may come from either;
   7. a rise that starts on a win screen, or first shows after one with the counter hidden in
      between, or comes within 10 s after a win with no play since (the reward added on the next
      menu) -> `level_reward` (attributed to the won attempt);

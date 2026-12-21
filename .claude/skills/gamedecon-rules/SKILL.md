@@ -88,10 +88,14 @@ already running when the recording starts is flagged by GameDecon
 Many apps have no level number and no win/fail screen (for example a rewarded app that pays
 points for playing other games and watching ads). Then:
 
-- leave out `level`, `win_screens`, `fail_screens`, `board` and `level_metrics`;
-- describe the screens that exist (home, offer wall, ad, reward popup, cash-out/shop, the game
-  being played) with roles `menu`, `ad`, `shop`, `overlay`, `other`;
-- declare every currency the app shows (points, coins, cash) as `currency` counters.
+- set `"level": {"none": true}` and leave out `win_screens`, `fail_screens`, `board` and
+  `level_metrics`;
+- describe the screens that exist (home, offer wall, ad, reward popup, cash-out/shop) with
+  roles `menu`, `ad`, `shop`, `overlay`, and put the games being played in `play_screens`:
+  with `"none": true` their time is play time, and no attempts are made;
+- declare every currency the app shows (points, coins, cash) as `currency` counters, with
+  `"decimals": true` for cash shown in cents, and a countdown such as "0h:14m:30s" as a
+  `timer` with `"format": "h:m:s"`.
 
 The level sheet will then be empty, which is expected; time per screen, the economy and the
 coverage report are the results. Say so in the report.

@@ -575,6 +575,10 @@ def build_timeline(scan: ScanData, rules: Rules) -> Timeline:
     classified first, see classify.classify_frames)."""
     corrections, items = smooth(scan.frames, rules)
     runs = screen_runs(scan.frames, rules)
+    if rules.level.none:
+        # A game without levels: the time on play screens is play time, but there are no
+        # attempts to build (they would all be "level 1, try N").
+        return Timeline(runs=runs, attempts=[], corrections=corrections, items=items)
     builder = _AttemptBuilder(runs, stretches(scan.frames), scan.videos, rules)
     attempts = builder.build()
     items += builder.items

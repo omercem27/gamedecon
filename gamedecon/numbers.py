@@ -63,7 +63,12 @@ DEFAULT_SUFFIXES = "KMk"
 GROUP_SIZE = 3  # thousands are written in groups of three digits ("1,250,000")
 SECONDS_PER_MINUTE = 60
 SECONDS_PER_HOUR = 3600
-TIMER_FORMATS = ("m:ss", "seconds")
+TIMER_FORMATS = ("m:ss", "seconds", "h:m:s")
+# "h:m:s": clocks written with unit letters, "0h:14m:30s", "14m 30s", "45s".
+_UNIT_DIGIT = "[0-9OoIl]"
+_UNIT_CLOCK = re.compile(
+    r"(?<![\w])(?:(%s{1,3})\s*h\s*[:.]?\s*)?(?:(%s{1,2})\s*m\s*[:.]?\s*)?(?:(%s{1,2})\s*s)?(?![\w])"
+    % (_UNIT_DIGIT, _UNIT_DIGIT, _UNIT_DIGIT))
 
 _DIGITS = "0123456789"
 _GROUPING_MARKS = "., "      # between the digit groups of a number
@@ -210,11 +215,37 @@ def parse_timer(text: str, pattern: Optional[Pattern[str]] = None, timer_format:
     if timer_format and timer_format not in TIMER_FORMATS:
         raise ValueError("timer_format must be one of %s or empty, not %r"
                          % (", ".join(TIMER_FORMATS), timer_format))
+    if timer_format == "h:m:s":
+        return _parse_unit_clock(text, pattern)
 
     def parse_token(token: str) -> Optional[Tuple[float, float]]:
         return _parse_timer_token(token, timer_format, decimals)
 
     return _read_text(text, pattern, "", parse_token)
+
+
+def _parse_unit_clock(text: str, pattern: Optional[Pattern[str]]) -> ParsedNumber:
+    """Read "0h:14m:30s" as 870 seconds. Only with the format "h:m:s", so that "24m" on any
+    other counter is never taken as a time. Letters read for digits ("Oh:4m:2s") are repaired."""
+    cleaned = " ".join(fold_cyrillic_lookalikes(text).split())
+    if not cleaned:
+        return ParsedNumber(None, "missing")
+    if pattern is not None:
+        match = pattern.search(cleaned)
+        if match is None or not (match.group(1) or "").strip():
+            return ParsedNumber(None, "unparsed")
+        cleaned = match.group(1).strip()
+    for match in _UNIT_CLOCK.finditer(cleaned):
+        parts = match.groups()
+        if not any(parts):
+            continue
+        raw = "".join(part or "" for part in parts)
+        digits = [None if part is None else int(repair_lookalikes(part)) for part in parts]
+        seconds = (digits[0] or 0) * SECONDS_PER_HOUR + (digits[1] or 0) * SECONDS_PER_MINUTE \
+            + (digits[2] or 0)
+        status = "ok" if raw.isdigit() else "repaired"
+        return ParsedNumber(float(seconds), status, 1.0, match.group(0))
+    return ParsedNumber(None, "unparsed")
 
 
 def _read_text(text: str, pattern: Optional[Pattern[str]], suffixes: str,

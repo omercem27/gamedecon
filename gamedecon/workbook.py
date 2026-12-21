@@ -426,7 +426,9 @@ def build_summary(ws: object, analysis: Analysis, coverage_report: Sequence[str]
         ("Time in the shop (s)", split.shop), ("Time on ads (s)", split.ads),
         ("Time on result screens (s)", split.results),
         ("Time on popups and offers (s)", split.overlays),
-        ("Unrecognised time (s)", split.other),
+        ("Time on other screens (s)", round(split.other - split.unrecognised, 1)),
+        ("Ads watched", summary.ad_views),
+        ("Unrecognised time (s)", split.unrecognised),
     ]
     for totals in summary.economy:
         name = totals.counter

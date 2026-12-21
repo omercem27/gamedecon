@@ -68,6 +68,22 @@ class CounterTest(unittest.TestCase):
         statuses = [read_one(frame, rule, rules.min_conf).status for frame in scan.frames[::4]]
         self.assertEqual(statuses, ["ok", "unparsed", "missing"])
 
+    def test_an_old_balance_shown_when_a_page_opens_is_not_a_spend(self):
+        # B06: 52457 was the balance a while ago; the page shows it for a second on opening.
+        steps = [(2, ["PLAY", coins(52457)]), (3, ["PLAY", coins(70430)]), (13, ["Level 1"]),
+                 (1, ["PLAY", coins(52457)]), (3, ["PLAY", coins(86430)])]
+        scan, rules, _ = timeline_of(steps)
+        changes = counter_changes(read_counters(scan.frames, rules), scan.frames, rules)["coins"]
+        self.assertEqual([(c.before, c.after) for c in changes], [(52457, 70430), (70430, 86430)])
+
+    def test_a_real_spend_seen_when_a_page_opens_stays(self):
+        # The same shape, but the value on opening was never seen before: a real spend.
+        steps = [(2, ["PLAY", coins(500)]), (13, ["Level 1"]), (1, ["SHOP", coins(400)]),
+                 (3, ["SHOP", coins(300)])]
+        scan, rules, _ = timeline_of(steps)
+        changes = counter_changes(read_counters(scan.frames, rules), scan.frames, rules)["coins"]
+        self.assertEqual([(c.before, c.after) for c in changes], [(500, 400), (400, 300)])
+
     def test_a_digit_misread_during_a_count_up_is_removed(self):
         # B01: a sparkle passes over the first digit while the reward counts up.
         steps = [(2, ["PLAY", coins(2744)])]
@@ -226,6 +242,24 @@ class EconomyTest(unittest.TestCase):
             (2, ["PLAY", coins(2722)]), (5, ["Level 1"]), (2, ["LEVEL COMPLETE!"]),
             (15, ["SHOP"]), (2, ["PLAY", coins(2744)])])
         self.assertEqual(labels(events), [(22, "level_reward", 1, 1)])
+
+    def test_a_rise_after_an_ad_and_play_is_not_called_an_ad_reward(self):
+        # B05: the counter was hidden across play, an ad and more play.
+        _, _, _, _, _, events = analyse([
+            (2, ["PLAY", coins(105)]), (60, ["Level 1"]), (30, ["ADVERTISEMENT"]),
+            (110, ["Level 1"]), (2, ["PLAY", coins(115)])])
+        self.assertEqual([e.label for e in events], ["gain"])
+        self.assertTrue(any("hidden across an ad" in problem for problem in events[0].problems))
+
+    def test_a_reward_seen_right_after_an_ad_is_still_an_ad_reward(self):
+        _, _, _, _, _, events = analyse([
+            (2, ["PLAY", coins(100)]), (20, ["ADVERTISEMENT"]), (2, ["PLAY", coins(150)])])
+        self.assertEqual([e.label for e in events], ["ad_reward"])
+        # Also with a short bonus popup between the ad and the menu.
+        _, _, _, _, _, events = analyse([
+            (2, ["PLAY", coins(100)]), (20, ["ADVERTISEMENT"]), (1, ["NEW BOOSTER"]),
+            (2, ["PLAY", coins(150)])])
+        self.assertEqual([e.label for e in events], ["ad_reward"])
 
     def test_a_change_while_hidden_is_less_certain(self):
         _, _, _, _, _, events = analyse([
