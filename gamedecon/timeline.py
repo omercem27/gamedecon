@@ -24,7 +24,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 from .data import timecode
 from .model import (Attempt, Correction, CoverageItem, Frame, ScanData, ScreenRun, Timeline,
                     VideoInfo)
-from .rules import Rules
+from .rules import DEFAULT_ROLE, Rules
 
 RESULT_ROLES = ("win", "fail")
 # Roles a play stretch of one attempt may be interrupted by without ending the attempt (T4).
@@ -158,6 +158,41 @@ def _smooth_flicker(frames: Sequence[Frame], rules: Rules) -> List[Correction]:
     return corrections
 
 
+def _default_is_unmatched(rules: Rules) -> bool:
+    """True when the default screen only means "no rule matched". An author can also give the
+    name a meaning, by a screen rule of that name or by a role."""
+    return rules.role_of(rules.default) == DEFAULT_ROLE and \
+        all(rule.name != rules.default for rule in rules.screens)
+
+
+def _restore_recognised(frames: Sequence[Frame], corrections: Sequence[Correction],
+                        rules: Rules) -> List[Correction]:
+    """T2, only in a game without levels: a short screen that a rule recognised does not become
+    an unmatched one, because "no rule matched" is not a screen that could go on behind it.
+    Returns the corrections that stay.
+
+    The frames are marked `restored`: their time counts and their counters are read, but one
+    may be a misread inside an unmatched ad, so they decide nothing. Play stays smoothed, and
+    this runs after T3, which sees the unmatched stretch as a whole.
+    """
+    if not rules.level.none or not _default_is_unmatched(rules):
+        return list(corrections)
+    position = {(frame.video, frame.ms): number for number, frame in enumerate(frames)}
+    kept = []
+    for correction in corrections:
+        first = position[(correction.start.video, correction.start.ms)]
+        part = frames[first:first + correction.frames]
+        if (correction.corrected != rules.default or correction.observed == rules.default
+                or rules.role_of(correction.observed) == "play"
+                or any(frame.screen != rules.default for frame in part)):
+            kept.append(correction)
+            continue
+        for frame in part:
+            frame.screen = correction.observed
+            frame.restored = True
+    return kept
+
+
 @dataclass
 class _ResultCheck:
     """What has happened since the last result screen, for the T3 checks."""
@@ -280,6 +315,7 @@ def smooth(frames: Sequence[Frame], rules: Rules) -> Tuple[List[Correction], Lis
     flicker = _smooth_flicker(frames, rules)
     impossible, items = _fix_impossible_results(frames, rules)
     flicker += _smooth_flicker(frames, rules)
+    flicker = _restore_recognised(frames, flicker, rules)
     for correction in flicker:
         items.append(CoverageItem(kind="state_correction", severity="info",
                                   detail=correction.reason[0].upper() + correction.reason[1:] + ".",
@@ -297,7 +333,8 @@ def screen_runs(frames: Sequence[Frame], rules: Rules) -> List[ScreenRun]:
         runs.append(ScreenRun(screen=stretch.screen, role=rules.role_of(stretch.screen),
                               start=stretch.frames[0].ref(), end=stretch.frames[-1].ref(),
                               duration_ms=stretch.duration_ms, frames=len(stretch.frames),
-                              level=stretch.level, inferred_frames=inferred))
+                              level=stretch.level, inferred_frames=inferred,
+                              restored=stretch.frames[0].restored))
     return runs
 
 
@@ -339,6 +376,8 @@ class _AttemptBuilder:
         self.away_since_last_result = False
         # A doubt about the attempt being opened, found before it exists (T6).
         self.pending_flag = ""
+        # Attempts that another level ended while a continue offer was still open.
+        self.offer_open: List[Attempt] = []
 
     def min_play_ms(self, run: ScreenRun) -> int:
         return self.rules.min_play_ms_at(self.videos[run.start.video].step_ms)
@@ -352,7 +391,18 @@ class _AttemptBuilder:
             previous = run
         if self.current is not None:
             self.finish("open", "recording_ended")
+        if self.rules.level.next_level_is_win:
+            self.win_by_next_level()
         return self.attempts
+
+    def win_by_next_level(self) -> None:
+        """T4: the rules say that the next level opens only after a win."""
+        for attempt in next_level_opened(self.attempts):
+            if attempt not in self.offer_open:
+                attempt.result = "win"
+                attempt.end_reason = "next_level_opened"
+                attempt.flag("no result screen was seen; it was taken as a win because the next "
+                             "level opened", "medium")
 
     # Each kind of run.
 
@@ -374,6 +424,8 @@ class _AttemptBuilder:
         if current is not None and run.level is not None:
             known = current.labels.most_common(1)[0][0] if current.labels else None
             if known is not None and known != run.level:
+                if current.continue_pending:
+                    self.offer_open.append(current.attempt)
                 self.finish("unknown", "level_changed")
                 current = None
         if current is None:
@@ -503,6 +555,25 @@ class _AttemptBuilder:
             self.finish("open", "recording_ended")
 
 
+def next_level_opened(attempts: Sequence[Attempt]) -> List[Attempt]:
+    """The attempts without a result screen that ended because play of exactly the next level
+    began. The new number must be a read label of an attempt of its own (not a short stretch),
+    and the old level must not come right after it, unless the new one was won: the new number
+    may then be a misread, whatever ended its attempt (a fail, a menu, another number)."""
+    opened = []
+    for number, attempt in enumerate(attempts[:-1]):
+        following = attempts[number + 1]
+        after = attempts[number + 2] if number + 2 < len(attempts) else None
+        if attempt.end_reason not in ("level_changed", "next_level_opened") or \
+                attempt.level is None or following.level_source != "label" or \
+                following.level != attempt.level + 1:
+            continue
+        if following.result != "win" and after is not None and after.level == attempt.level:
+            continue
+        opened.append(attempt)
+    return opened
+
+
 def _total_ms(attempt: Attempt, videos: Dict[str, VideoInfo]) -> int:
     """Time from the first play line to the result (or to the end of the last play line)."""
     if attempt.result_frame is not None:
@@ -558,16 +629,19 @@ def set_windows(attempts: Sequence[Attempt], runs: Sequence[ScreenRun]) -> None:
     """Each attempt's window starts after the last result or menu run before its first play.
 
     Difficulty banners, pre-level boosters and tutorial popups shown before play belong to
-    the attempt through this window.
+    the attempt through this window. A win taken from the next level opening has no result
+    run: there the next window starts after the last play run of the won attempt.
     """
+    won_end = None
     for attempt in attempts:
         start = runs[0].start if runs else attempt.start
         for run, following in zip(runs, runs[1:]):
             if run.start.session_ms >= attempt.start.session_ms:
                 break
-            if run.role in RESULT_ROLES or run.role == "menu":
+            if run.role in RESULT_ROLES or run.role == "menu" or run.end == won_end:
                 start = following.start
         attempt.window_start = start
+        won_end = attempt.end if attempt.end_reason == "next_level_opened" else None
 
 
 def build_timeline(scan: ScanData, rules: Rules) -> Timeline:

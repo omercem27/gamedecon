@@ -27,6 +27,9 @@ struct RecognizedText {
   let width: Double
   let height: Double
   let confidence: Double
+  /// From the start of the text to its end, in fractions of the part that was read, y upwards:
+  /// to the right for upright text, to the left for text that was read upside down.
+  let direction: CGVector
 }
 
 /// Reads the text inside `box` (fractions of the frame, origin top-left) and returns it in reading
@@ -54,7 +57,9 @@ func recognizeText(with handler: VNImageRequestHandler, in box: NormalizedBox,
                                 y: box.y1 + (1 - Double(found.maxY)) * boxHeight,
                                 width: Double(found.width) * boxWidth,
                                 height: Double(found.height) * boxHeight,
-                                confidence: Double(best.confidence)))
+                                confidence: Double(best.confidence),
+                                direction: CGVector(dx: observation.topRight.x - observation.topLeft.x,
+                                                    dy: observation.topRight.y - observation.topLeft.y)))
   }
   return texts
 }

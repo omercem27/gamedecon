@@ -18,6 +18,7 @@ from .economy import build_events
 from .features import fill_attempts
 from .model import Coverage, ScanData, Timeline
 from .rules import Rules
+from .shown import LONGER_TEXT, quoted_screen_text
 from .timeline import build_timeline
 
 UNMATCHED_EXAMPLES = 15
@@ -89,7 +90,13 @@ def assessment_report(result: Assessment) -> str:
     lines += ["  %s" % (row,) for row in result.events] or ["  none"]
     lines += [""] + coverage_lines(result.coverage, max_items=40)
     lines += ["", "Texts on frames that matched no screen (seconds):"]
-    lines += ["  %r %.1f" % item for item in result.unmatched_texts] or ["  none"]
+    shown = [(text, sec) for text, sec in result.unmatched_texts
+             if quoted_screen_text(text) != LONGER_TEXT]
+    lines += ["  %r %.1f" % item for item in shown]
+    longer = len(result.unmatched_texts) - len(shown)
+    if longer:
+        lines.append("  %d longer texts are left out (see the frames, or ocr.jsonl)" % longer)
+    lines += [] if result.unmatched_texts else ["  none"]
     lines += ["", "Score (lower is better): %g; problems the rules could fix: %d" % (
         result.score, result.rule_problems)]
     return "\n".join(lines)

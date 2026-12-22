@@ -14,7 +14,7 @@ from typing import Callable, Dict, List, Optional, Sequence
 from .columns import (Table, attempts_table, counters_table, coverage_table, economy_table,
                       frames_table, levels_table, screens_table)
 from .data import timecode
-from .model import Analysis, CurrencyTotals, Summary
+from .model import Analysis, CurrencyTotals, Cycle, Summary
 
 
 def write_atomically(path: str, write: Callable[[object], None],
@@ -124,6 +124,27 @@ def _balance_check(totals: CurrencyTotals) -> str:
         _money(expected), _money(totals.end_balance), verdict)
 
 
+def _source_lines(totals: CurrencyTotals) -> List[str]:
+    """What the reward popups explain; only when the rules have "reward" popups."""
+    if totals.earned_by_source is None:
+        return []
+    named = ", ".join("%s: %s" % (source, _money(amount))
+                      for source, amount in totals.earned_by_source.items())
+    rest = round(totals.earned - sum(totals.earned_by_source.values()), 9)
+    return ["- Earned by source named on a popup: %s; no source named: %s" % (named, _money(rest))]
+
+
+def _summary_values(summary: Summary) -> Dict[str, object]:
+    """summary.json; "earned_by_source" is written only for counters with "reward" popups."""
+    values = dataclasses.asdict(summary)
+    for totals in values["economy"]:
+        if totals["earned_by_source"] is None:
+            del totals["earned_by_source"]
+    if values["cycles"] is None:
+        del values["cycles"]
+    return values
+
+
 def _currency_lines(totals: CurrencyTotals) -> List[str]:
     by_level = ", ".join("level %s: %s" % (level, _money(amount))
                          for level, amount in totals.earned_by_level.items()) or "-"
@@ -139,7 +160,7 @@ def _currency_lines(totals: CurrencyTotals) -> List[str]:
             "; changed between recording files: %s" % _money(totals.between_recordings)
             if totals.between_recordings else ""),
         "- Check: %s" % _balance_check(totals),
-        "- Earned per level: %s" % by_level,
+        "- Earned per level: %s" % by_level] + _source_lines(totals) + [
         "- Spent on: %s" % spent,
         "- Typical spend per failed attempt: %s" % _money(totals.spend_per_fail),
         "- Typical price of a continue: %s" % _money(totals.typical_continue_price),
@@ -165,6 +186,27 @@ def _economy_section(analysis: Analysis) -> List[str]:
     return lines
 
 
+def _cycles_section(cycles: Sequence[Cycle]) -> List[str]:
+    """The stretches between the resets of a currency, for games without levels."""
+    names = sorted({name for cycle in cycles for name in cycle.earned})
+    lines = ["## Cycles", "",
+             "From one reset of a currency to the next. Seconds are recorded time. \"Cut\" names "
+             "the ends that are not in the recording. A reset between two recording files is "
+             "only seen when the balance is lower afterwards.", "",
+             "| Currency | # | Start | End | Length (s) | Play (s) | Ads (s) | Ads watched | "
+             "Balance | %sEnded by | Cut |" % "".join("Earned: %s | " % name for name in names),
+             "|---|---:|---|---|---:|---:|---:|---:|---|" + "---:|" * len(names) + "---|---|"]
+    for cycle in cycles:
+        lines.append("| %s | %d | %s %s | %s %s | %.1f | %.1f | %.1f | %d | %s -> %s | %s%s | %s |"
+                     % (cycle.counter, cycle.number, cycle.start.video, timecode(cycle.start.ms),
+                        cycle.end.video, timecode(cycle.end.ms), cycle.recorded_seconds,
+                        cycle.play_seconds, cycle.ad_seconds, cycle.ads_watched,
+                        _money(cycle.start_balance), _money(cycle.end_balance),
+                        "".join("%s | " % _money(cycle.earned.get(name)) for name in names),
+                        cycle.ended_by, cycle.cut_by_recording))
+    return lines
+
+
 def markdown(analysis: Analysis, coverage_report: Sequence[str]) -> str:
     """The whole report.md."""
     summary = analysis.summary
@@ -179,6 +221,8 @@ def markdown(analysis: Analysis, coverage_report: Sequence[str]) -> str:
         lines.append("Win rate over decided attempts: %.0f%%" % (summary.win_rate * 100))
     lines += ["Analysis id: %s (GameDecon %s)" % (summary.analysis_id, summary.gamedecon), ""]
     lines += _time_section(summary) + [""] + _levels_section(summary) + [""]
+    if summary.cycles is not None:
+        lines += _cycles_section(summary.cycles) + [""]
     lines += _attempts_section(analysis) + [""] + _economy_section(analysis) + [""]
     lines += ["## Coverage", "", "```"] + list(coverage_report) + ["```", ""]
     return "\n".join(lines)
@@ -222,7 +266,7 @@ def write_reports(analysis: Analysis, out_dir: str, has_timer: bool, has_board: 
         written.append(path)
     summary_path = os.path.join(out_dir, "summary.json")
     write_atomically(summary_path, lambda handle: json.dump(
-        dataclasses.asdict(analysis.summary), handle, indent=2, ensure_ascii=False))
+        _summary_values(analysis.summary), handle, indent=2, ensure_ascii=False))
     report_path = os.path.join(out_dir, "report.md")
     write_atomically(report_path, lambda handle: handle.write(markdown(analysis, coverage_report)))
     clips_path = os.path.join(out_dir, "clips.html")

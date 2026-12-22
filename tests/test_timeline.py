@@ -6,6 +6,7 @@ from helpers import RULES_CONFIG, ROOT, load_script, make_rules, results, timeli
 
 from gamedecon.classify import classify_frames
 from gamedecon.rules import load_rules
+from gamedecon.summary import ad_views
 from gamedecon.timeline import build_timeline
 
 def play(level: int, coins: int = 0):
@@ -135,6 +136,140 @@ class LevelFlickerTest(unittest.TestCase):
                                       (1, ["LEVEL COMPLETE!"])])
         self.assertEqual(results(timeline), [(13, 1, "win")])
         self.assertTrue(any("level label of 15" in item.detail for item in timeline.items))
+
+
+class RecognisedAmongUnmatchedTest(unittest.TestCase):
+    """In a game without levels a short screen that a rule recognised is not renamed to "no rule
+    matched"; it only never decides anything. A levelled game smooths it away."""
+
+    def screens(self, middle, seconds=0.75, **changes):
+        changes.setdefault("level", {"none": True})
+        _, _, timeline = timeline_of([(3, ["SHOP"]), (1, ["abc"]), (seconds, middle),
+                                      (1, ["abc"]), (3, ["SHOP"])], rules=make_rules(**changes))
+        return [(run.screen, run.duration_ms) for run in timeline.runs], timeline
+
+    def test_a_short_ad_between_unmatched_stretches_keeps_its_time_and_is_marked(self):
+        runs, timeline = self.screens(["ADVERTISEMENT"])
+        self.assertEqual(runs, [("shop", 3000), ("other", 1000), ("ad", 750), ("other", 1000),
+                                ("shop", 3000)])
+        self.assertEqual([run.restored for run in timeline.runs],
+                         [False, False, True, False, False])
+        self.assertEqual((timeline.corrections, timeline.items), ([], []))
+
+    def test_a_short_menu_stays_as_well_but_play_does_not(self):
+        self.assertEqual(self.screens(["PLAY"])[0][2], ("home", 750))
+        board = [{"name": "play", "text": ["^BOARD$"]}] + RULES_CONFIG["screens"]
+        runs, timeline = self.screens(["BOARD"], screens=board)
+        self.assertEqual(runs, [("shop", 3000), ("other", 2750), ("shop", 3000)])
+        self.assertEqual(len(timeline.corrections), 1)
+
+    def test_a_levelled_game_smooths_every_short_screen(self):
+        for middle in (["ADVERTISEMENT"], ["PLAY"], ["CONTINUE?"], ["NEW BLOCKER"], play(2)):
+            runs, timeline = self.screens(middle, level=RULES_CONFIG["level"])
+            self.assertEqual(runs, [("shop", 3000), ("other", 2750), ("shop", 3000)])
+            self.assertEqual(len(timeline.corrections), 1)
+
+    def test_an_ad_blip_starts_no_ad_view(self):
+        steps = [(1, ["PLAY"]), (3, ["abc"]), (0.5, ["ADVERTISEMENT"]), (3, ["abc"]),
+                 (0.5, ["ADVERTISEMENT"]), (3, ["abc"]), (1, ["PLAY"])]
+        real = [(1, ["PLAY"]), (10, ["ADVERTISEMENT"]), (1, ["abc"]), (0.5, ["SHOP"]),
+                (1, ["abc"]), (10, ["ADVERTISEMENT"]), (1, ["PLAY"])]
+        for level in ({"none": True}, RULES_CONFIG["level"]):
+            for script, expected in ((steps, 0), (real, 1)):
+                _, rules, timeline = timeline_of(script, rules=make_rules(level=level))
+                self.assertEqual(ad_views(timeline, rules.default), expected)
+
+    def test_a_short_screen_between_two_real_screens_is_still_smoothed(self):
+        _, _, timeline = timeline_of([(3, ["PLAY"]), (0.75, ["ADVERTISEMENT"]), (3, ["PLAY"])],
+                                     rules=make_rules(level={"none": True}))
+        self.assertEqual([run.screen for run in timeline.runs], ["home"])
+
+    def test_a_default_screen_the_rules_name_themselves_is_a_real_screen(self):
+        # The author named the default screen by a rule, or gave it a role: it means something.
+        named = RULES_CONFIG["screens"] + [{"name": "game", "text": ["^abc$"]}]
+        for changes in ({"default": "game", "screens": named},
+                        {"default": "game", "play_screens": ["play", "game"]}):
+            runs, _ = self.screens(["ADVERTISEMENT"], **changes)
+            self.assertEqual(runs, [("shop", 3000), ("game", 2750), ("shop", 3000)])
+
+
+class NextLevelIsWinTest(unittest.TestCase):
+    """The rules key "level": {"next_level_is_win": true}."""
+
+    def rules(self, **changes):
+        return make_rules(level=dict(RULES_CONFIG["level"], next_level_is_win=True), **changes)
+
+    def test_the_next_level_opening_is_a_win_only_when_the_rules_say_so(self):
+        steps = [(2, ["PLAY"]), (6, play(1)), (20, play(2)), (1, ["LEVEL COMPLETE!"])]
+        _, _, timeline = timeline_of(steps, rules=self.rules())
+        self.assertEqual(results(timeline), [(1, 1, "win"), (2, 1, "win")])
+        first, second = timeline.attempts
+        self.assertEqual((first.confidence, first.end_reason), ("medium", "next_level_opened"))
+        self.assertIn("the next level opened", first.problems[0])
+        self.assertIsNone(first.result_frame)
+        self.assertEqual((second.confidence, second.problems), ("high", []))
+        _, _, timeline = timeline_of(steps)
+        self.assertEqual(results(timeline), [(1, 1, "unknown"), (2, 1, "win")])
+        self.assertEqual((timeline.attempts[0].confidence, timeline.attempts[0].end_reason),
+                         ("high", "level_changed"))
+
+    def test_the_next_level_may_open_after_an_unrecognised_transition(self):
+        _, _, timeline = timeline_of([(2, ["PLAY"]), (6, play(1)), (1, ["abc"]), (6, play(2)),
+                                      (1, ["LEVEL FAILED"])], rules=self.rules())
+        self.assertEqual(results(timeline), [(1, 1, "win"), (2, 1, "fail")])
+
+    def test_a_jump_a_fall_a_menu_and_the_end_are_not_wins(self):
+        for steps, expected in (
+                ([(6, play(1)), (6, play(3))], [(1, 1, "unknown"), (3, 1, "open")]),
+                ([(6, play(4)), (6, play(3))], [(4, 1, "unknown"), (3, 1, "open")]),
+                ([(6, play(1)), (3, ["PLAY"]), (6, play(2))], [(1, 1, "unknown"), (2, 1, "open")]),
+                ([(6, play(1)), (1, ["LEVEL FAILED"]), (6, play(2))],
+                 [(1, 1, "fail"), (2, 1, "open")])):
+            _, _, timeline = timeline_of([(2, ["PLAY"])] + steps, rules=self.rules())
+            self.assertEqual(results(timeline), expected)
+
+    def test_a_number_seen_too_briefly_or_taken_back_does_not_prove_a_win(self):
+        # A label misread for a moment, or for longer than a flicker: the old level goes on.
+        _, _, timeline = timeline_of([(2, ["PLAY"]), (6, play(1)), (0.5, play(2)),
+                                      (3, ["PLAY"])], rules=self.rules())
+        self.assertEqual(results(timeline), [(1, 1, "unknown")])
+        _, _, timeline = timeline_of([(2, ["PLAY"]), (6, play(5)), (1, play(6)), (6, play(5)),
+                                      (1, ["LEVEL FAILED"])], rules=self.rules())
+        self.assertEqual(results(timeline), [(5, 1, "unknown"), (6, 1, "unknown"), (5, 2, "fail")])
+
+    def test_a_misread_number_just_before_the_level_ends_is_not_a_win(self):
+        # Level 5 is read as 6 for its last second, then failed or left, and played again.
+        for ending, result in (([(1, ["LEVEL FAILED"])], "fail"), ([(3, ["PLAY"])], "unknown")):
+            _, _, timeline = timeline_of(
+                [(2, ["PLAY"]), (10, play(5)), (1, play(6))] + ending
+                + [(10, play(5)), (1, ["LEVEL FAILED"])], rules=self.rules())
+            self.assertEqual(results(timeline),
+                             [(5, 1, "unknown"), (6, 1, result), (5, 2, "fail")])
+
+    def test_an_older_level_replayed_after_the_next_one_was_won_keeps_its_win(self):
+        _, _, timeline = timeline_of(
+            [(2, ["PLAY"]), (10, play(5)), (10, play(6)), (1, ["LEVEL COMPLETE!"]),
+             (3, ["PLAY"]), (10, play(5)), (1, ["LEVEL FAILED"])], rules=self.rules())
+        self.assertEqual(results(timeline), [(5, 1, "win"), (6, 1, "win"), (5, 2, "fail")])
+
+    def test_an_open_continue_offer_before_the_next_level_is_not_a_win(self):
+        _, _, timeline = timeline_of([(2, ["PLAY"]), (6, play(1)), (2, ["CONTINUE?"]),
+                                      (6, play(2)), (1, ["LEVEL COMPLETE!"])], rules=self.rules())
+        self.assertEqual(results(timeline), [(1, 1, "unknown"), (2, 1, "win")])
+
+    def test_a_level_number_that_was_only_assumed_proves_nothing(self):
+        # The second level shows its number for a moment only; its attempt has none.
+        screens = make_rules_screens_with_timer()
+        _, _, timeline = timeline_of([(2, ["PLAY"]), (6, play(1)), (0.5, play(2)),
+                                      (3, ["PLAY"]), (6, ["1:30"]), (1, ["LEVEL COMPLETE!"])],
+                                     rules=self.rules(screens=screens))
+        self.assertEqual([a.result for a in timeline.attempts], ["unknown", "win"])
+
+    def test_the_next_level_starts_its_own_window(self):
+        # What was seen in the won level (a banner, a booster) is not part of the next one.
+        _, _, timeline = timeline_of([(2, ["PLAY"]), (6, play(1)), (1, ["abc"]), (6, play(2)),
+                                      (1, ["LEVEL COMPLETE!"])], rules=self.rules())
+        self.assertEqual([a.window_start.ms for a in timeline.attempts], [2000, 8000])
 
 
 class ResultAfterAdTest(unittest.TestCase):

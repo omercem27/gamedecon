@@ -35,7 +35,8 @@ DIFFICULTIES = ("Normal", "Hard", "Very Hard")
 
 # Every status a counter reading can have (see CounterReading.status).
 READING_STATUSES = ("ok", "repaired", "missing", "hidden", "unparsed", "clipped",
-                    "low_confidence", "spike_removed", "stale", "animating", "suspect")
+                    "low_confidence", "spike_removed", "stale", "out_of_order", "animating",
+                    "suspect")
 
 # Coverage items: how serious, and the fixed vocabulary of kinds.
 SEVERITIES = ("info", "warning", "problem")
@@ -45,7 +46,7 @@ COVERAGE_KINDS = (
     "level_assumed", "result_without_play", "short_play_ignored", "recording_boundary",
     "layout_uncertain", "evidence_unavailable", "missing_dependency", "clip_failed",
     "no_audio", "audio_unconfirmed", "rules_warning", "popup_unassigned", "counter_rounded",
-    "attempt_cut_by_recording",
+    "attempt_cut_by_recording", "counter_out_of_order", "ad_may_continue",
 )
 
 # The keys of Coverage.stats, in the order they are reported.
@@ -156,6 +157,11 @@ class Frame:
     # before a result taken as play) or "ad" (an unreadable stretch between a result and the
     # same result shown again). Counters are not read on "ad" frames.
     assumed: str = ""
+    # True for a short recognised screen that the state machine kept between two unmatched
+    # stretches (rule T2, games without levels). It may be a misread, so it decides nothing.
+    restored: bool = False
+    # Counter name -> the texts of its box read again, enlarged (rules key "zoom", see zoom.py).
+    enlarged: Dict[str, List[Text]] = field(default_factory=dict)
 
     def ref(self) -> FrameRef:
         """The reference that output rows carry to point back at this frame."""
@@ -255,6 +261,7 @@ class ScreenRun:
     frames: int
     level: Optional[int] = None
     inferred_frames: int = 0           # lines whose screen the state machine set
+    restored: bool = False             # see Frame.restored
 
 
 @dataclass
@@ -318,6 +325,7 @@ class Attempt:
     segments: int
     result: str                        # one of ATTEMPT_RESULTS
     end_reason: str = ""  # "" | level_changed | left_to_menu | recording_ended | continue_declined
+    #                       | next_level_opened (a win without a result screen, rules)
     result_frame: Optional[FrameRef] = None   # first line of the result run
     result_end: Optional[FrameRef] = None     # last line of the result run
     result_screen: str = ""
@@ -394,6 +402,7 @@ class CounterEvent:
     problems: List[str] = field(default_factory=list)
     previous: Optional[FrameRef] = None  # last line that showed `before`
     hidden_ms: int = 0                 # how long the counter was not visible
+    source: str = ""                   # what a reward popup named as its source ("reward" rules)
 
     def flag(self, problem: str, confidence: str = "") -> None:
         """Record a problem with this event; the confidence can only stay or go down."""
@@ -418,6 +427,8 @@ class FeatureFacts:
     items: List[CoverageItem]
     booster_first_level: Dict[str, Optional[int]]
     booster_icon_frames: Dict[str, FrameRef]
+    # Boosters whose first level may be earlier: their count was not read on this frame before
+    booster_unread_before: Dict[str, FrameRef] = field(default_factory=dict)
 
 
 @dataclass
@@ -463,6 +474,13 @@ class OverviewRow:
     description: str = ""
     description_source: str = ""       # "rules" | "tutorial_popup" | ""
     first_frame: Optional[FrameRef] = None
+    or_earlier: bool = False           # first_level is only the latest it can be
+
+    def first_level_cell(self) -> object:
+        """What the workbook prints: 3, "3 or earlier", or None for an empty cell."""
+        if self.first_level is not None and self.or_earlier:
+            return "%d or earlier" % self.first_level
+        return self.first_level
 
 
 @dataclass
@@ -500,6 +518,26 @@ class CurrencyTotals:
     spent_per_play_minute: Optional[float]
     reset: float = 0.0              # taken away by resets (prestige), not spent
     between_recordings: float = 0.0  # net change between recording files, in no total
+    # Earned per source named by a reward popup; None = no "reward" rule adds to this counter.
+    earned_by_source: Optional[Dict[str, float]] = None
+
+
+@dataclass
+class Cycle:
+    """The stretch between two resets of one currency: the unit of a game without levels."""
+    counter: str                    # the currency whose resets split the session
+    number: int                     # from 1, per counter
+    start: FrameRef                 # first line of the cycle
+    end: FrameRef                   # last line of the cycle
+    recorded_seconds: float         # what was recorded of it (pauses between files left out)
+    play_seconds: float
+    ad_seconds: float
+    ads_watched: int
+    start_balance: Optional[float]  # of `counter`
+    end_balance: Optional[float]
+    earned: Dict[str, float]        # per currency, changes between recording files left out
+    ended_by: str                   # "reset" | "between_recordings" | "recording_ended"
+    cut_by_recording: str           # which ends were not recorded: "", "start", "end", "both"
 
 
 @dataclass
@@ -523,6 +561,7 @@ class Summary:
     coverage: Dict[str, float]
     gamedecon: str = ""          # the GameDecon version that wrote this analysis
     ad_views: int = 0            # ads watched: runs of ad screens, short gaps joined
+    cycles: Optional[List[Cycle]] = None  # only for games without levels that have resets
 
 
 @dataclass

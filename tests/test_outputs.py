@@ -140,6 +140,45 @@ class OutputTest(unittest.TestCase):
         self.assertTrue(all(cell.data_type != "f" for row in frames.iter_rows() for cell in row))
 
 
+    def _analyze_with_popup(self, reward):
+        popup = {"name": "wheel", "text": ["^YOU WON$"], "box": [0.0, 0.3, 1.0, 0.7]}
+        if reward:
+            popup["reward"] = {"counter": "coins", "source": "lucky wheel",
+                               "pattern": "^\\+({number})$", "box": [0.0, 0.3, 1.0, 0.7]}
+        with open(self.rules, "w", encoding="utf-8") as handle:
+            json.dump(dict(RULES_CONFIG, screens=[popup] + RULES_CONFIG["screens"]), handle)
+        write_ocr([[(2, ["PLAY", "Coins 1000"]), (2, ["YOU WON", "+250"]),
+                    (2, ["PLAY", "Coins 1250"]), (2, ["PLAY", "Coins 1300"])]],
+                  self.path("ocr.jsonl"))
+        analyze(self.folder, self.rules, say=quiet)
+        with open(self.path("economy.csv"), encoding="utf-8") as handle:
+            rows = list(csv.DictReader(handle))
+        with open(self.path("report.md"), encoding="utf-8") as handle:
+            report = handle.read()
+        with open(self.path("summary.json"), encoding="utf-8") as handle:
+            totals = json.load(handle)["economy"][0]
+        return rows, report, totals
+
+    def test_the_source_a_popup_names_is_in_every_output(self):
+        rows, report, totals = self._analyze_with_popup(True)
+        self.assertEqual([(row["delta"], row["label"], row["source"]) for row in rows],
+                         [("250", "gain", "lucky wheel"), ("50", "gain", "")])
+        self.assertIn("- Earned by source named on a popup: lucky wheel: 250; no source named: 50",
+                      report)
+        self.assertEqual(totals["earned_by_source"], {"lucky wheel": 250})
+        if openpyxl is not None:
+            book = openpyxl.load_workbook(self.path("deconstruction.xlsx"))
+            summary = {row[0].value: row[1].value for row in book["Summary"].iter_rows()}
+            self.assertEqual(summary["coins earned from lucky wheel"], 250)
+
+    def test_without_reward_popups_the_outputs_do_not_mention_sources(self):
+        rows, report, totals = self._analyze_with_popup(False)
+        self.assertEqual(len(rows), 2)
+        self.assertNotIn("source", rows[0])
+        self.assertNotIn("Earned by source", report)
+        self.assertNotIn("earned_by_source", totals)
+
+
 class MissingPackageTest(unittest.TestCase):
     """Without openpyxl, numpy or Pillow everything else is still written, and it is said."""
 

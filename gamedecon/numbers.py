@@ -21,7 +21,8 @@ How a text is read:
    screen rounded the real value (100 for "12.5K").
 
 Timers are read the same way, as "m:ss" (also "h:mm:ss") or as plain seconds. The separator
-of a timer may be read as ":", ".", ";" or a space.
+of a timer may be read as ":", ".", ";" or a space. A clock with unit letters ("1h 5m 47s") is
+unparsed when the word next to it looks like a misread part of it ("Th 59m 44s").
 
 Note for maintainers: this file is called numbers.py, like a module of the standard library.
 That is harmless as long as Python is started from the repository root (`python3 -m
@@ -29,7 +30,7 @@ gamedecon`, `python3 -m unittest discover -s tests`), which is the only supporte
 """
 import re
 from dataclasses import dataclass
-from typing import Callable, List, Match, Optional, Pattern, Tuple
+from typing import Callable, List, Match, Optional, Pattern, Sequence, Tuple
 
 # Letters and signs that text recognition confuses with digits, and the digit each stands
 # for. The list is the one in docs/DESIGN_RULES.md ("Number recognition").
@@ -69,6 +70,10 @@ _UNIT_DIGIT = "[0-9OoIl]"
 _UNIT_CLOCK = re.compile(
     r"(?<![\w])(?:(%s{1,3})\s*h\s*[:.]?\s*)?(?:(%s{1,2})\s*m\s*[:.]?\s*)?(?:(%s{1,2})\s*s)?(?![\w])"
     % (_UNIT_DIGIT, _UNIT_DIGIT, _UNIT_DIGIT))
+# The word right before or after such a clock ("Th 59m 44s", "1h 5im 47s"), with nothing but
+# spaces or a clock separator between.
+_WORD_BEFORE = re.compile(r"(\w+)['’]?[\s:.]*$")
+_WORD_AFTER = re.compile(r"['’]?[\s:.]*(\w+)")
 
 _DIGITS = "0123456789"
 _GROUPING_MARKS = "., "      # between the digit groups of a number
@@ -104,6 +109,9 @@ NUMBER_PLACEHOLDER = "{number}"
 _MARK = _character_class(_GROUPING_MARKS)
 _NUMBER_SHAPE = re.compile(r"\d+(?:" + _MARK + r"\d+)*")
 _CLOCK_SEPARATOR = _character_class(_TIMER_SEPARATORS)
+# A number inside any text: it starts a word, or follows the "x" of a count ("x3").
+_NUMBER_IN_TEXT = re.compile(r"(?<![^\WxX])" + NUMBER_TOKEN)
+_TOTAL_AFTER = re.compile("/" + NUMBER_TOKEN)
 _MINUTES_SECONDS = re.compile(r"(\d+)" + _CLOCK_SEPARATOR + r"(\d\d)")
 _HOURS_MINUTES_SECONDS = re.compile(
     r"(\d+)" + _CLOCK_SEPARATOR + r"(\d\d)" + _CLOCK_SEPARATOR + r"(\d\d)")
@@ -228,17 +236,26 @@ def _parse_unit_clock(text: str, pattern: Optional[Pattern[str]]) -> ParsedNumbe
     """Read "0h:14m:30s" as 870 seconds. Only with the format "h:m:s", so that "24m" on any
     other counter is never taken as a time. Letters read for digits ("Oh:4m:2s") are repaired."""
     cleaned = " ".join(fold_cyrillic_lookalikes(text).split())
+    before = after = ""
     if not cleaned:
         return ParsedNumber(None, "missing")
     if pattern is not None:
         match = pattern.search(cleaned)
         if match is None or not (match.group(1) or "").strip():
             return ParsedNumber(None, "unparsed")
-        cleaned = match.group(1).strip()
+        # Where the group reaches the edge of the match, the text beyond it may continue the
+        # clock; what the pattern itself matched around the group is the author's business.
+        before = cleaned[:match.start(1)] if match.start(1) == match.start() else ""
+        after = cleaned[match.end(1):] if match.end(1) == match.end() else ""
+        cleaned = match.group(1)
     for match in _UNIT_CLOCK.finditer(cleaned):
         parts = match.groups()
         if not any(parts):
             continue
+        exact = pattern is not None and match.group(0).strip() == cleaned.strip()
+        is_cut = _exact_clock_is_cut if exact else _clock_is_cut
+        if is_cut(before + cleaned[:match.start()], parts, cleaned[match.end():] + after):
+            return ParsedNumber(None, "unparsed", token=match.group(0).strip())
         raw = "".join(part or "" for part in parts)
         digits = [None if part is None else int(repair_lookalikes(part)) for part in parts]
         seconds = (digits[0] or 0) * SECONDS_PER_HOUR + (digits[1] or 0) * SECONDS_PER_MINUTE \
@@ -246,6 +263,76 @@ def _parse_unit_clock(text: str, pattern: Optional[Pattern[str]]) -> ParsedNumbe
         status = "ok" if raw.isdigit() else "repaired"
         return ParsedNumber(float(seconds), status, 1.0, match.group(0))
     return ParsedNumber(None, "unparsed")
+
+
+def _clock_is_cut(before: str, parts: Sequence[Optional[str]], after: str) -> bool:
+    """True when the word right before or after a unit clock is most likely a misread part of
+    it: "Th 59m 44s" and "1h 5im 47s" would lose the hour or the minutes without a sign of it.
+    What the lost part said is not guessed. Such a word holds a digit, is a single letter, or
+    is at most three letters ending in a unit that the clock lacks on that side ("Th", "Tm").
+    Any other word ("in 1h 5m", "5m left") is no part of the clock. After the seconds a clock
+    is complete."""
+    larger, smaller = _missing_units(parts)
+    for word, missing in ((_WORD_BEFORE.search(before), larger),
+                          (_WORD_AFTER.match(after) if smaller else None, smaller)):
+        if word is None:
+            continue
+        letters = word.group(1)
+        if any(character.isdigit() for character in letters):
+            return True
+        if missing and (len(letters) == 1 or len(letters) <= 3 and letters[-1] in missing):
+            return True
+    return False
+
+
+def _exact_clock_is_cut(before: str, parts: Sequence[Optional[str]], after: str) -> bool:
+    """`_clock_is_cut` for a clock that is all the rule's pattern captured. Its author chose the
+    clock on a text that may hold other numbers ("Day 3 5h 10m", "5h 10m 3/5"), so a number next
+    to it is no doubt as such. Lost hours still are: without hours the text before is judged as
+    strictly as ever. With hours only a digit that touches them or a day count is a doubt, and
+    after the clock only a digit that touches it, what still ends in a missing unit ("5im",
+    "5 47s", "lls", "Tm"), and after bare hours a number that ends the text ("1h 5")."""
+    larger, smaller = _missing_units(parts)
+    if larger:
+        if _clock_is_cut(before, parts, ""):
+            return True
+    elif re.search(r"\d(?:[.'’]?|\s*d['’]?[\s:.]*)$", before):
+        return True
+    if not smaller:
+        return False
+    lost = r"(?:\w{1,3}[\s:.]+)?(?:\w*\d\w*|%s{1,2}\s*)[%s]\b" % (_UNIT_DIGIT, smaller)
+    if "m" in smaller:
+        lost += r"|\w{0,2}m\b|\d{1,2}$"
+    return re.match(r"\d|['’]?[\s:.]*(?:%s)" % lost, after) is not None
+
+
+def _missing_units(parts: Sequence[Optional[str]]) -> Tuple[str, str]:
+    """The units (of "hms") that a clock lacks before its first and after its last part."""
+    units = [unit for unit, part in zip("hms", parts) if part is not None]
+    return "hms"[:"hms".index(units[0])], "hms"["hms".index(units[-1]) + 1:]
+
+
+def text_of_value(text: str, value: float) -> str:
+    """The part of `text` that reads as `value`, as written, with the total of a "6/60"; "" when
+    no part does. For showing a value without the rest of the text; the value itself is read
+    with the counter's rules."""
+    cleaned = " ".join(text.split())
+    folded = fold_cyrillic_lookalikes(cleaned)
+    spans = [match.span() for match in _UNIT_CLOCK.finditer(folded) if any(match.groups())]
+    numbers = [match.span() for match in _NUMBER_IN_TEXT.finditer(folded)]
+    spans += numbers
+    # "3 1200" is one token, but a pattern may have taken one word of it.
+    spans += [(start + word.start(), start + word.end()) for start, end in numbers
+              for word in re.finditer(r"\S+", folded[start:end])]
+    suffixes = "".join(SUFFIX_MULTIPLIERS) + "".join(SUFFIX_MULTIPLIERS).lower()
+    for start, end in spans:
+        part = cleaned[start:end].strip()
+        if value in (parse_number(part, suffixes=suffixes).value,
+                     parse_number(part, decimals=True, suffixes=suffixes).value,
+                     parse_timer(part).value, parse_timer(part, timer_format="h:m:s").value):
+            total = _TOTAL_AFTER.match(folded, end)
+            return part + (cleaned[end:total.end()] if total else "")
+    return ""
 
 
 def _read_text(text: str, pattern: Optional[Pattern[str]], suffixes: str,

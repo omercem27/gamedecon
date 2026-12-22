@@ -13,6 +13,8 @@ from .data import timecode
 from .model import (COVERAGE_STATS, Coverage, CoverageItem, CounterEvent, CounterReading, Frame,
                     ScanData, Timeline)
 from .rules import Rules
+from .shown import counter_text, quoted_counter_text, quoted_screen_texts
+from .summary import returned_ads
 
 # Readings that count as "could not be read": the counter was expected on that screen.
 UNREADABLE_STATUSES = ("unparsed", "clipped", "low_confidence")
@@ -33,7 +35,7 @@ def _unmatched_items(frames: Sequence[Frame], rules: Rules) -> List[CoverageItem
             duration = sum(line.duration_ms for line in stretch)
             if duration >= rules.coverage_gap_ms:
                 texts = Counter(text.s for line in stretch for text in line.texts)
-                shown = ", ".join('"%s"' % text for text, _ in texts.most_common(3)) or "no text"
+                shown = quoted_screen_texts(text for text, _ in texts.most_common(3))
                 items.append(CoverageItem(
                     kind="unmatched_frames", severity="warning",
                     detail="%.1f s from %s matched no screen of the rules (text seen: %s)."
@@ -98,21 +100,61 @@ def _counter_items(readings: Dict[str, List[CounterReading]]) -> List[CoverageIt
                 stretch.append(reading)
                 continue
             if stretch:
-                example = stretch[0].raw_text or "nothing"
+                example = quoted_counter_text(stretch[0].raw_text) if stretch[0].raw_text \
+                    else "nothing"
                 items.append(CoverageItem(
                     kind="counter_unreadable", severity="warning",
-                    detail="%s could not be read on %d frame(s) from %s (read: \"%s\")."
+                    detail="%s could not be read on %d frame(s) from %s (read: %s)."
                            % (name, len(stretch), timecode(stretch[0].frame.ms), example),
                     frame=stretch[0].frame, end=stretch[-1].frame, count=len(stretch)))
                 stretch = []
+        late = [reading for reading in series if reading.status == "out_of_order"]
+        if late:
+            items.append(CoverageItem(
+                kind="counter_out_of_order", severity="warning",
+                detail="%s can only rise (\"only_rises\"), but %d frame(s) showed a value that "
+                       "does not fit the ones around it, first \"%s\" at %s. These were left "
+                       "out." % (
+                           name, len(late), counter_text(late[0].raw_text, late[0].raw_value),
+                           timecode(late[0].frame.ms)),
+                frame=late[0].frame, count=len(late)))
         rounded = [reading for reading in series if reading.resolution > 1]
         if rounded:
             items.append(CoverageItem(
                 kind="counter_rounded", severity="info",
                 detail="%s is shown rounded (for example \"%s\"), so changes smaller than %g "
-                       "cannot be seen." % (name, rounded[0].raw_text, rounded[0].resolution),
+                       "cannot be seen." % (name, counter_text(rounded[0].raw_text,
+                                                         rounded[0].raw_value),
+                                            rounded[0].resolution),
                 frame=rounded[0].frame))
     return items
+
+
+# Up to this many places get an item each; more are listed in one item, the first ones by time.
+AD_RETURNS_LISTED = 3
+AD_RETURN_TIMES = 10
+
+
+def _ad_items(timeline: Timeline, rules: Rules) -> List[CoverageItem]:
+    """Places where a second ad may be the first one, left and opened again. The number of ads
+    is not changed: two real ads in a row look the same."""
+    pairs = returned_ads(timeline, rules.default)
+    if len(pairs) <= AD_RETURNS_LISTED:
+        return [CoverageItem(
+            kind="ad_may_continue", severity="info",
+            detail="The ad at %s followed %.1f s after another one, with no play between; it "
+                   "may be the same ad continued. It is counted as a new ad." % (
+                       timecode(second.start.ms), gap_ms / 1000.0),
+            frame=second.start, end=second.end) for _, second, gap_ms in pairs]
+    places = ["%s %s" % (second.start.video, timecode(second.start.ms)) for _, second, _ in pairs]
+    more = len(places) - AD_RETURN_TIMES
+    return [CoverageItem(
+        kind="ad_may_continue", severity="info",
+        detail="%d ads followed shortly after another one, with no play between; each may be the "
+               "same ad continued. They are counted as new ads (at %s%s)." % (
+                   len(places), ", ".join(places[:AD_RETURN_TIMES]),
+                   " and %d more" % more if more > 0 else ""),
+        frame=pairs[0][1].start, end=pairs[-1][1].end, count=len(pairs))]
 
 
 def _attempt_items(timeline: Timeline) -> List[CoverageItem]:
@@ -175,6 +217,7 @@ def build_coverage(scan: ScanData, timeline: Timeline, readings: Dict[str, List[
     items += _unmatched_items(scan.frames, rules)
     items += list(timeline.items)
     items += _attempt_items(timeline)
+    items += _ad_items(timeline, rules)
     items += _counter_items(readings)
     items += list(extra_items)
     for warning in rules.warnings:

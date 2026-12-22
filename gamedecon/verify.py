@@ -108,8 +108,8 @@ def compare(reference: Analysis, candidate: Analysis, tolerance_ms: int) -> List
     differences += _compare_levels(reference, candidate, tolerance_ms)
     for name, ref_rows, can_rows in (("blocker", reference.blockers, candidate.blockers),
                                      ("booster", reference.boosters, candidate.boosters)):
-        if [(row.name, row.first_level, row.kind) for row in ref_rows] != \
-                [(row.name, row.first_level, row.kind) for row in can_rows]:
+        if [(row.name, row.first_level_cell(), row.kind) for row in ref_rows] != \
+                [(row.name, row.first_level_cell(), row.kind) for row in can_rows]:
             differences.append("The %s overview differs." % name)
     for key in COVERAGE_KEYS:
         if candidate.coverage.stats[key] > reference.coverage.stats[key]:

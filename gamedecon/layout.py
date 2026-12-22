@@ -39,7 +39,7 @@ from .icons import (CANON_CELL_PX, LayoutUnavailable, canonical_cells, icon_temp
 from .model import BoardGrid, BoardLayout, FrameRef
 
 __all__ = ["LayoutUnavailable", "analyse_board", "cleared_cells", "same_layout",
-           "write_schematic"]
+           "same_picture", "write_schematic"]
 
 # ---------------------------------------------------------------- named constants
 # A pixel counts as part of a real edge when the colour step across it (largest channel, 0-255,
@@ -120,6 +120,18 @@ PANEL_STEP_DELTA_E = 3.0
 HIDDEN_LINE_RISK = 0.005
 # Share of the holes inside the board that must look like slots before slot style is assumed.
 SLOT_MIN_SHARE_OF_HOLES = 0.6
+# Boards inside a declared frame (board.frame_color).
+OUTSIDE_CELL = "(outside)"       # label of a grid cell that is not part of the board (L shapes)
+FRAME_DELTA_E = 10.0            # a pixel this close to the frame colour is frame
+FRAME_LINE_SHARE = 0.02         # a row or column of the box holds frame above this share
+FRAME_THICKNESS_TOLERANCE = 0.3  # seen thickness versus frame_cells (soft edges count as inside)
+FRAMED_PITCH_TOLERANCE = 0.04   # width and height must give the same cell size within this share
+FRAMED_CELL_SHARE = 0.8         # middle part of a cell whose four quarters must be one colour
+FRAMED_CELL_DELTA_E = 14.0      # ... within this distance
+FRAMED_MIN_SCORE = 0.8          # share of one-coloured cells below which no grid is taken
+FRAMED_MIN_LEAD = 0.1           # ... and by which the best grid must beat the next one
+FRAMED_FRAME_CELL = 0.25        # a cell with this share of frame pixels is not a board cell
+FRAMED_CLEAN_CELL = 0.05        # a board cell has fewer frame pixels than this
 SCHEMATIC_CELL_PX = 24
 SCHEMATIC_GAP_PX = 2
 SCHEMATIC_MARGIN_PX = 6
@@ -667,7 +679,8 @@ def analyse_crop(crop: Image.Image, rows_hint: Optional[int] = None,
                   thresholds: Optional[Dict[str, float]] = None, grid: Optional[Lattice] = None,
                   palette: Optional[Dict[str, Tuple[int, int, int]]] = None,
                   max_colors: Optional[int] = None, colour_ncc: bool = True,
-                  detect_visible_empty: bool = True) -> Measurement:
+                  detect_visible_empty: bool = True,
+                  framed: Optional["FramedCells"] = None) -> Measurement:
     """Describe the board in a crop of the declared board box (the measured algorithm of the
     board-layout probe; see the module docstring for the steps)."""
     rgb = np.asarray(crop.convert("RGB"))
@@ -718,6 +731,9 @@ def analyse_crop(crop: Image.Image, rows_hint: Optional[int] = None,
     typical_gap = rgb_to_lab(np.median(corners.reshape(-1, 3), axis=0))
     versus_typical = np.sqrt(((centres_lab - typical_gap) ** 2).sum(axis=2))
     occupied = (np.minimum(contrast, versus_typical) >= OCCUPIED_MIN_DELTA_E) | (blocker != "")
+    if framed is not None:             # frame and empty colour are declared: no guessing
+        occupied = framed.occupied | ((blocker != "") & ~framed.outside)
+        blocker[framed.outside] = ""
     members = occupied.copy()
     seen_empty_style = "none"
     if detect_visible_empty and occupied.any():
@@ -752,6 +768,8 @@ def analyse_crop(crop: Image.Image, rows_hint: Optional[int] = None,
         for c in range(cols):
             if blocker[r, c]:
                 cells[r][c] = str(blocker[r, c])
+            elif framed is not None and framed.outside[r, c]:
+                cells[r][c] = OUTSIDE_CELL
     out_palette: Dict[str, Tuple[int, int, int]] = {}
     ambiguous = 0
     if len(lab_list):
@@ -792,11 +810,13 @@ def analyse_crop(crop: Image.Image, rows_hint: Optional[int] = None,
         for label in row:
             if label == "empty":
                 empty += 1
+            elif label == OUTSIDE_CELL:
+                continue
             elif icons and label in icons:
                 blocker_counts[label] = blocker_counts.get(label, 0) + 1
             else:
                 color_counts[label] = color_counts.get(label, 0) + 1
-    skip = ["empty"] + list(icons or {})
+    skip = ["empty", OUTSIDE_CELL] + list(icons or {})
     hinted = bool(rows_hint) and bool(cols_hint)
     if grid is None and not hinted and seen_empty_style == "none":
         row_room = not rows_hint and lat_rows > rows
@@ -1027,6 +1047,8 @@ def draw_schematic(layout: Measurement, icons: Optional[Dict[str, Image.Image]] 
             y = SCHEMATIC_MARGIN_PX + r * step
             box = [x, y, x + SCHEMATIC_CELL_PX - 1, y + SCHEMATIC_CELL_PX - 1]
             label = layout.cells[r][c]
+            if label == OUTSIDE_CELL:
+                continue
             if label == "empty":
                 draw.rounded_rectangle(box, 4, outline=(78, 82, 100), width=1)
             elif icons and label in icons:
@@ -1067,13 +1089,27 @@ def analyse_board(image_path: str, board_rules: object, icons: Dict[str, "Image.
     if declared:
         palette = {name: _rgb(value) for name, value in declared.items()}
     lattice = None
+    framed = None
+    has_frame = bool(getattr(board_rules, "frame_color", ""))
     if start is not None and start.grid is not None and start.rows and start.cols:
         lattice = _lattice_on(crop, start)
         palette = {name: _rgb(value) for name, value in start.palette.items()} or palette
+    if has_frame:
+        framed = read_frame(np.asarray(crop), _rgb(board_rules.frame_color),
+                            _rgb(board_rules.empty_color), board_rules.frame_cells,
+                            getattr(board_rules, "rows", None), getattr(board_rules, "cols", None),
+                            lattice, start.cells if lattice is not None else None)
+        if framed.grid is None:
+            layout = BoardLayout(frame, 0, 0, [], {}, {}, 0, 0)
+            for problem in framed.problems:
+                layout.flag(problem, "low")
+            return layout
+        lattice = framed.grid
     measured = analyse_crop(crop, rows_hint=getattr(board_rules, "rows", None),
                             cols_hint=getattr(board_rules, "cols", None), icons=icons,
                             thresholds=thresholds, grid=lattice, palette=palette,
-                            max_colors=getattr(board_rules, "max_colors", None))
+                            max_colors=getattr(board_rules, "max_colors", None),
+                            framed=framed)
     layout = BoardLayout(frame=frame, rows=measured.rows, cols=measured.cols, cells=measured.cells,
                          color_counts=measured.color_counts, blocker_counts=measured.blocker_counts,
                          object_count=measured.object_count, empty_cells=measured.empty_cells,
@@ -1082,14 +1118,309 @@ def analyse_board(image_path: str, board_rules: object, icons: Dict[str, "Image.
         layout.grid = BoardGrid(x0=measured.grid.x0, y0=measured.grid.y0,
                                 pitch_x=measured.grid.pitch_x, pitch_y=measured.grid.pitch_y,
                                 crop_width=crop.width, crop_height=crop.height)
-    for problem in measured.problems:
+    for problem in (framed.problems if framed is not None else []) + measured.problems:
         layout.flag(problem, "low")
-    if layout.grid is not None and start is None:
-        for side in sides_cut_off(np.asarray(crop), layout):
+    if layout.grid is not None and start is None and framed is None:
+        ring = frame_like_ring(layout)
+        sized = (getattr(board_rules, "rows", None), getattr(board_rules, "cols", None)) == \
+            (layout.rows, layout.cols)
+        if ring and not sized and ring not in declared:
+            layout.flag("the outer ring of cells is mostly one colour (%s) that the cells inside "
+                        "do not have; it may be a frame around the board, not cells (if they are "
+                        "cells, give the board's rows and cols, or its colors, in the rules)"
+                        % ring, "low")
+        cut = sides_cut_off(np.asarray(crop), layout)
+        bands = sides_with_band(np.asarray(crop), layout, cut)
+        if bands:
+            layout.flag("what sticks out at the %s edge of the board box runs on in one colour "
+                        "for more than a cell: it is probably a frame or the background, not "
+                        "cells, so do not make the box larger for it (frame_color describes a "
+                        "thick frame)" % " and ".join(bands), "low")
+        for side in [side for side in cut if side not in bands]:
             layout.flag("the board seems to continue past the %s edge of the board box, so part "
-                        "of it may be cut off: make the board box in the rules larger" % side,
-                        "low")
+                        "of it may be cut off: make the board box in the rules larger, or "
+                        "describe the frame there if it is one (frame_color)" % side, "low")
     return layout
+
+
+# ---------------------------------------------------------------- boards inside a declared frame
+@dataclass
+class FramedCells:
+    """The grid of a board inside a declared frame, and what each cell is."""
+    grid: Optional[Lattice] = None
+    outside: Optional[np.ndarray] = None    # cells of the grid that are not board (L shapes)
+    occupied: Optional[np.ndarray] = None   # board cells that do not show the empty colour
+    problems: List[str] = field(default_factory=list)
+
+
+def lab_distance(rgb: np.ndarray, colour: Sequence[float]) -> np.ndarray:
+    """Colour distance of every pixel (or cell) to one colour."""
+    difference = rgb_to_lab(rgb) - rgb_to_lab(np.array(colour, dtype=float))
+    return np.sqrt((difference ** 2).sum(axis=-1))
+
+
+def frame_bounds(mask: np.ndarray) -> Optional[Tuple[int, int, int, int]]:
+    """Outer edges (left, top, right, bottom) of the frame pixels."""
+    across = np.nonzero(mask.mean(axis=0) >= FRAME_LINE_SHARE)[0]
+    down = np.nonzero(mask.mean(axis=1) >= FRAME_LINE_SHARE)[0]
+    if not len(across) or not len(down):
+        return None
+    return int(across[0]), int(down[0]), int(across[-1]) + 1, int(down[-1]) + 1
+
+
+def frame_thickness(mask: np.ndarray) -> float:
+    """Typical thickness in pixels of the frame that touches the sides of `mask`.
+
+    Coloured gates in the frame give no run at all and the corners give a run as long as the
+    side; neither says how thick the frame is.
+    """
+    longest = 0.3 * min(mask.shape)
+    runs = []
+    for side in (mask, mask[:, ::-1], mask.T, mask.T[:, ::-1]):
+        lengths = np.where(side.all(axis=1), side.shape[1], np.argmin(side, axis=1))
+        runs.append(lengths[(lengths > 0) & (lengths < longest)])
+    lengths = np.concatenate(runs)
+    if not len(lengths):
+        return 0.0
+    # Bevel lines give runs of a pixel or two.
+    return float(np.median(lengths[lengths >= 0.5 * np.percentile(lengths, 90)]))
+
+
+def mixed_cells(lab: np.ndarray, frame_share: np.ndarray, grid: Lattice) -> np.ndarray:
+    """Cells that are neither one colour nor clearly a piece of the frame.
+
+    A block may cover many cells without a gap, so only this tells a right grid from a
+    slightly wrong one: a cell of a wrong grid lies across the edge of two blocks.
+    """
+    mixed = np.zeros((grid.rows, grid.cols), dtype=bool)
+    margin = (1.0 - FRAMED_CELL_SHARE) / 2.0
+    steps = (margin, 0.5, 1.0 - margin)
+    for r in range(grid.rows):
+        for c in range(grid.cols):
+            if frame_share[r, c] >= FRAMED_FRAME_CELL:
+                continue
+            xs = [int(round(grid.x0 + (c + s) * grid.pitch_x)) for s in steps]
+            ys = [int(round(grid.y0 + (r + s) * grid.pitch_y)) for s in steps]
+            quarters = [lab[ys[j]:ys[j + 1]:2, xs[i]:xs[i + 1]:2] for j in (0, 1) for i in (0, 1)]
+            quarters = np.array([np.median(part.reshape(-1, 3), axis=0) for part in quarters])
+            spread = np.sqrt(((quarters[:, None] - quarters[None]) ** 2).sum(axis=2)).max()
+            mixed[r, c] = spread > FRAMED_CELL_DELTA_E or frame_share[r, c] > FRAMED_CLEAN_CELL
+    return mixed
+
+
+def frame_shares(mask: np.ndarray, grid: Lattice) -> np.ndarray:
+    """Share of frame pixels in every cell."""
+    xs = [int(round(grid.x0 + c * grid.pitch_x)) for c in range(grid.cols + 1)]
+    ys = [int(round(grid.y0 + r * grid.pitch_y)) for r in range(grid.rows + 1)]
+    return np.array([[float(mask[ys[r]:ys[r + 1], xs[c]:xs[c + 1]].mean())
+                      for c in range(grid.cols)] for r in range(grid.rows)])
+
+
+def framed_grids(bounds: Tuple[int, int, int, int], thickness: float, frame_cells: float,
+                 rows_hint: Optional[int], cols_hint: Optional[int]) -> List[Lattice]:
+    """Every grid of square cells that fits between the outer edges of the frame."""
+    left, top, right, bottom = bounds
+    grids = []
+    for rows in ([rows_hint] if rows_hint else range(1, MAX_CELLS_PER_SIDE + 1)):
+        for cols in ([cols_hint] if cols_hint else range(1, MAX_CELLS_PER_SIDE + 1)):
+            pitch_x = (right - left) / (cols + 2.0 * frame_cells)
+            pitch_y = (bottom - top) / (rows + 2.0 * frame_cells)
+            pitch = (pitch_x + pitch_y) / 2.0
+            if min(pitch_x, pitch_y) < MIN_PITCH_PX \
+                    or abs(pitch_x / pitch_y - 1.0) > FRAMED_PITCH_TOLERANCE \
+                    or abs(thickness / (frame_cells * pitch) - 1.0) > FRAME_THICKNESS_TOLERANCE:
+                continue
+            grids.append(Lattice(left + frame_cells * pitch_x, top + frame_cells * pitch_y,
+                                 pitch_x, pitch_y, rows, cols))
+    return grids
+
+
+def read_frame(rgb: np.ndarray, frame_rgb: Sequence[int], empty_rgb: Sequence[int],
+               frame_cells: float, rows_hint: Optional[int] = None,
+               cols_hint: Optional[int] = None, start_grid: Optional[Lattice] = None,
+               start_cells: Optional[List[List[str]]] = None) -> FramedCells:
+    """Find the board inside its frame, whatever its size and place in the box.
+
+    The outer edges of the frame and its thickness in cells leave a few possible grids; the
+    one whose cells are each one colour is taken. For the last frame of an attempt the start
+    grid is given: blocks may be anywhere then, but the frame must still be there.
+    """
+    found = FramedCells()
+    lab = rgb_to_lab(rgb)
+    to_frame = lab - rgb_to_lab(np.array(frame_rgb, dtype=float))
+    mask = np.sqrt((to_frame ** 2).sum(axis=2)) <= FRAME_DELTA_E
+    bounds = frame_bounds(mask)
+    if bounds is None:
+        found.problems.append("the board's frame (frame_color) is not in the board box")
+        return found
+    left, top, right, bottom = bounds
+    if start_grid is not None:
+        out_x, out_y = frame_cells * start_grid.pitch_x, frame_cells * start_grid.pitch_y
+        expected = (start_grid.x0 - out_x, start_grid.y0 - out_y,
+                    start_grid.x0 + start_grid.cols * start_grid.pitch_x + out_x,
+                    start_grid.y0 + start_grid.rows * start_grid.pitch_y + out_y)
+        if max(abs(a - b) for a, b in zip(bounds, expected)) > 0.25 * start_grid.pitch_x:
+            found.problems.append("the board's frame is not where it was at the start")
+            return found
+        found.grid = start_grid
+        found.outside = np.array([[label == OUTSIDE_CELL for label in row]
+                                  for row in start_cells])
+        found.occupied = ~found.outside & not_empty(rgb, start_grid, empty_rgb)
+        return found
+
+    height, width = mask.shape
+    if left < CUT_OFF_MIN_STRIP_PX or top < CUT_OFF_MIN_STRIP_PX \
+            or width - right < CUT_OFF_MIN_STRIP_PX or height - bottom < CUT_OFF_MIN_STRIP_PX:
+        found.problems.append("the board's frame reaches the edge of the board box, so part of "
+                              "the board may be cut off")
+    thickness = frame_thickness(mask[top:bottom, left:right])
+    scored = []
+    for grid in framed_grids(bounds, thickness, frame_cells, rows_hint, cols_hint):
+        shares = frame_shares(mask, grid)
+        mixed = mixed_cells(lab, shares, grid)
+        scored.append((1.0 - float(mixed.mean()), grid, shares, mixed))
+    scored.sort(key=lambda item: -item[0])
+    if not scored or scored[0][0] < FRAMED_MIN_SCORE:
+        found.problems.append("no grid of one-coloured cells fits inside the board's frame "
+                              "(pictures or numbers on the blocks cannot be read)")
+        return found
+    score, grid, shares, mixed = scored[0]
+    found.grid = grid
+    if len(scored) > 1 and score - scored[1][0] < FRAMED_MIN_LEAD:
+        found.problems.append("two grids fit inside the board's frame (%dx%d and %dx%d)" % (
+            grid.cols, grid.rows, scored[1][1].cols, scored[1][1].rows))
+    if mixed.any():
+        found.problems.append("%d cell(s) are not one colour" % int(mixed.sum()))
+    is_frame = shares >= FRAMED_FRAME_CELL
+    blocks = ~is_frame & not_empty(rgb, grid, empty_rgb)
+    found.outside = is_frame | beyond_frame(rgb, grid, frame_cells, is_frame, blocks, frame_rgb,
+                                            empty_rgb, found.problems)
+    found.occupied = blocks & ~found.outside
+    doubtful = frame_coloured_cells(rgb, grid, frame_cells, is_frame, found.outside, frame_rgb)
+    if doubtful:
+        found.problems.append("%d cell(s) inside the board have the frame's colour; they may be "
+                              "blocks, not a piece of the frame" % doubtful)
+    hidden = sides_beyond_frame(rgb, bounds, thickness)
+    if hidden:
+        found.problems.append("something lies outside the %s edge of the frame that was found; "
+                              "a part of the board may be missing" % " and ".join(hidden))
+    if rooms_without_blocks(found.outside, found.occupied):
+        found.problems.append("a closed-off part of the grid holds no block; it may not belong "
+                              "to the board")
+    return found
+
+
+def rooms_without_blocks(outside: np.ndarray, occupied: np.ndarray) -> bool:
+    """True when board cells cannot be reached from any block (a hole in a ring-shaped board
+    shows the background, which can look like empty cells)."""
+    reached = occupied.copy()
+    stack = [tuple(cell) for cell in np.argwhere(occupied)]
+    while stack:
+        r, c = stack.pop()
+        for nr, nc in ((r - 1, c), (r + 1, c), (r, c - 1), (r, c + 1)):
+            if 0 <= nr < reached.shape[0] and 0 <= nc < reached.shape[1] \
+                    and not reached[nr, nc] and not outside[nr, nc]:
+                reached[nr, nc] = True
+                stack.append((nr, nc))
+    return bool((~reached & ~outside).any())
+
+
+def not_empty(rgb: np.ndarray, grid: Lattice, empty_rgb: Sequence[int]) -> np.ndarray:
+    """Cells whose middle does not have the colour of an empty cell."""
+    xs = [grid.x0 + c * grid.pitch_x for c in range(grid.cols + 1)]
+    ys = [grid.y0 + r * grid.pitch_y for r in range(grid.rows + 1)]
+    centres, _ = cell_colours(rgb, xs, ys)
+    return lab_distance(centres, empty_rgb) >= OCCUPIED_MIN_DELTA_E
+
+
+def beyond_frame(rgb: np.ndarray, grid: Lattice, frame_cells: float, is_frame: np.ndarray,
+                 blocks: np.ndarray, frame_rgb: Sequence[int], empty_rgb: Sequence[int],
+                 problems: List[str]) -> np.ndarray:
+    """Cells of the grid that lie outside the frame (the open corner of an L-shaped board).
+
+    They often look like empty cells. The outermost cells of the board have the frame or a
+    gate next to them; a cell with only background there is outside, and so are the cells
+    without blocks that it touches.
+    """
+    beyond = np.zeros_like(is_frame)
+    background = border_colour(rgb)
+    away = 0.5 + 0.5 * frame_cells
+    stack = []
+    for r in range(grid.rows):
+        for c in range(grid.cols):
+            for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                if is_frame[r, c] or (0 <= r + dr < grid.rows and 0 <= c + dc < grid.cols):
+                    continue
+                x = grid.x0 + (c + 0.5 + dc * away) * grid.pitch_x
+                y = grid.y0 + (r + 0.5 + dr * away) * grid.pitch_y
+                reach = 0.15 * grid.pitch_x
+                colour = patch_median(rgb, x - reach, y - reach, x + reach, y + reach)
+                if lab_distance(colour, frame_rgb) > OCCUPIED_MIN_DELTA_E \
+                        and min(lab_distance(colour, background),
+                                lab_distance(colour, empty_rgb)) < OCCUPIED_MIN_DELTA_E:
+                    stack.append((r, c))
+    while stack:
+        r, c = stack.pop()
+        if beyond[r, c] or is_frame[r, c]:
+            continue
+        if blocks[r, c]:
+            if NO_FRAME_AT_BLOCK not in problems:
+                problems.append(NO_FRAME_AT_BLOCK)
+            continue
+        beyond[r, c] = True
+        stack += [(nr, nc) for nr, nc in ((r - 1, c), (r + 1, c), (r, c - 1), (r, c + 1))
+                  if 0 <= nr < grid.rows and 0 <= nc < grid.cols]
+    return beyond
+
+
+def frame_coloured_cells(rgb: np.ndarray, grid: Lattice, frame_cells: float,
+                         is_frame: np.ndarray, outside: np.ndarray,
+                         frame_rgb: Sequence[int]) -> int:
+    """How many frame-coloured cells may be blocks: a frame that follows the shape of the board
+    has the background behind it, in the same cell, beside it or in the next cell outside."""
+    background = border_colour(rgb)
+    away = 0.5 + 0.5 * frame_cells
+
+    def is_background(r: float, c: float) -> bool:
+        x, y = grid.x0 + (c + 0.5) * grid.pitch_x, grid.y0 + (r + 0.5) * grid.pitch_y
+        reach = 0.1 * grid.pitch_x
+        colour = patch_median(rgb, x - reach, y - reach, x + reach, y + reach)
+        return bool(lab_distance(colour, background)
+                    < min(OCCUPIED_MIN_DELTA_E, lab_distance(colour, frame_rgb)))
+
+    spots = [(dr, dc) for dr in (-0.3, 0.0, 0.3) for dc in (-0.3, 0.0, 0.3)]
+    behind = outside & ~is_frame
+    for r, c in np.argwhere(is_frame):
+        beside = [spot for on_edge, line in (
+            (r == 0, [(-away, dc) for dc in (-0.3, 0.0, 0.3)]),
+            (r == grid.rows - 1, [(away, dc) for dc in (-0.3, 0.0, 0.3)]),
+            (c == 0, [(dr, -away) for dr in (-0.3, 0.0, 0.3)]),
+            (c == grid.cols - 1, [(dr, away) for dr in (-0.3, 0.0, 0.3)])) if on_edge
+            for spot in line]
+        behind[r, c] = any(is_background(r + dr, c + dc) for dr, dc in spots + beside)
+    return sum(1 for r, c in np.argwhere(is_frame)
+               if not behind[max(0, r - 1):r + 2, max(0, c - 1):c + 2].any())
+
+
+def sides_beyond_frame(rgb: np.ndarray, bounds: Tuple[int, int, int, int], thickness: float
+                       ) -> List[str]:
+    """The sides where something other than the background lies outside the frame that was found,
+    over a good part of its length: gates that hide the frame, and the blocks they face. The
+    first half of a frame's thickness is left out, a frame may have a dark rim or a shadow."""
+    left, top, right, bottom = bounds
+    near = int(round(thickness / 2.0))
+    far = near + max(CUT_OFF_MIN_STRIP_PX, near)
+    strips = {"top": rgb[max(0, top - far):max(0, top - near), left:right],
+              "bottom": rgb[bottom + near:bottom + far, left:right],
+              "left": rgb[top:bottom, max(0, left - far):max(0, left - near)],
+              "right": rgb[top:bottom, right + near:right + far]}
+    background = border_colour(rgb)
+    return [side for side, strip in strips.items() if strip.size
+            and (np.abs(strip.astype(int) - background).max(axis=2)
+                 > CUT_OFF_PIXEL_STEP).mean() > CUT_OFF_SHARE]
+
+
+NO_FRAME_AT_BLOCK = "blocks lie at the edge of the board without a frame next to them"
 
 
 # A strip outside the grid counts as board when this share of its pixels differs clearly from
@@ -1107,17 +1438,8 @@ def sides_cut_off(rgb: "np.ndarray", layout: BoardLayout) -> List[str]:
     Found when a level's board was bigger than the one the box was drawn from: the analysis
     then saw a smaller, complete-looking grid and said nothing.
     """
-    grid = layout.grid
-    height, width = rgb.shape[:2]
-    frame = np.concatenate([rgb[:FRAME_PX].reshape(-1, 3), rgb[-FRAME_PX:].reshape(-1, 3),
-                            rgb[:, :FRAME_PX].reshape(-1, 3), rgb[:, -FRAME_PX:].reshape(-1, 3)])
-    background = np.median(frame, axis=0)
-    left = int(max(0, grid.x0))
-    top = int(max(0, grid.y0))
-    right = int(min(width, grid.x0 + layout.cols * grid.pitch_x))
-    bottom = int(min(height, grid.y0 + layout.rows * grid.pitch_y))
-    strips = {"top": rgb[:top, left:right], "bottom": rgb[bottom:, left:right],
-              "left": rgb[top:bottom, :left], "right": rgb[top:bottom, right:]}
+    background = border_colour(rgb)
+    strips = strips_beside(rgb, layout)
     cut = []
     for side, strip in strips.items():
         if strip.size == 0 or min(strip.shape[:2]) < CUT_OFF_MIN_STRIP_PX:
@@ -1126,6 +1448,80 @@ def sides_cut_off(rgb: "np.ndarray", layout: BoardLayout) -> List[str]:
         if different.mean() > CUT_OFF_SHARE:
             cut.append(side)
     return cut
+
+
+def border_colour(rgb: "np.ndarray") -> "np.ndarray":
+    """The background colour: what most of the outer pixels of the crop show."""
+    frame = np.concatenate([rgb[:FRAME_PX].reshape(-1, 3), rgb[-FRAME_PX:].reshape(-1, 3),
+                            rgb[:, :FRAME_PX].reshape(-1, 3), rgb[:, -FRAME_PX:].reshape(-1, 3)])
+    return np.median(frame, axis=0)
+
+
+def strips_beside(rgb: "np.ndarray", layout: BoardLayout) -> Dict[str, "np.ndarray"]:
+    """The parts of the crop between the found grid and each edge of the crop."""
+    grid = layout.grid
+    height, width = rgb.shape[:2]
+    left = int(max(0, grid.x0))
+    top = int(max(0, grid.y0))
+    right = int(min(width, grid.x0 + layout.cols * grid.pitch_x))
+    bottom = int(min(height, grid.y0 + layout.rows * grid.pitch_y))
+    return {"top": rgb[:top, left:right], "bottom": rgb[bottom:, left:right],
+            "left": rgb[top:bottom, :left], "right": rgb[top:bottom, right:]}
+
+
+# What sticks out beside the grid is taken for a frame when one colour runs on, without a gap,
+# for this many cells; cells of a grid with gaps give runs of at most one cell.
+FRAME_BAND_CELLS = 1.8
+FRAME_BAND_SHARE = 0.1        # share of another side that must show the same colour
+# An outer ring of cells may be a frame when one colour, seen in all four corners, fills this
+# share of it and at most RING_MAX_INSIDE of the cells inside.
+RING_MIN_SHARE = 0.5
+RING_MAX_INSIDE = 0.1
+
+
+def sides_with_band(rgb: "np.ndarray", layout: BoardLayout, sides: Sequence[str]) -> List[str]:
+    """The sides where what sticks out runs on in one colour like a frame does, or shows the
+    colour of such a band on another side (between coloured gates in the frame)."""
+    if not sides:
+        return []
+    strips = strips_beside(rgb, layout)
+    background = border_colour(rgb)
+    lines = {side: np.median(strips[side], axis=0 if side in ("top", "bottom") else 1)
+             for side in sides}
+    bands = []
+    for side, line in lines.items():
+        pitch = layout.grid.pitch_x if side in ("top", "bottom") else layout.grid.pitch_y
+        visible = np.abs(line - background).max(axis=1) > CUT_OFF_PIXEL_STEP
+        start = 0
+        for i in range(len(line)):
+            if not visible[i] or np.abs(line[i] - line[start]).max() > UNIFORM_CHANNEL_TOLERANCE:
+                start = i
+            if visible[i] and i - start + 1 >= FRAME_BAND_CELLS * pitch:
+                bands.append(line[start])
+                break
+    return [side for side in sides
+            if any((np.abs(lines[side] - colour).max(axis=1) <= UNIFORM_CHANNEL_TOLERANCE).mean()
+                   >= FRAME_BAND_SHARE for colour in bands)]
+
+
+def frame_like_ring(layout: BoardLayout) -> str:
+    """The colour of the outer ring of cells when that ring may be a frame ("" otherwise).
+
+    An outer row and column of one colour are an ordinary board: the colour must fill most of
+    the ring, all four corners (gates are never there) and be (nearly) missing inside.
+    """
+    rows, cols, cells = layout.rows, layout.cols, layout.cells
+    if rows < 4 or cols < 4:
+        return ""
+    corners = [cells[0][0], cells[0][-1], cells[-1][0], cells[-1][-1]]
+    ring = cells[0] + cells[-1] + [row[k] for row in cells[1:-1] for k in (0, -1)]
+    inside = [label for row in cells[1:-1] for label in row[1:-1]]
+    for colour in layout.color_counts:
+        if ring.count(colour) >= RING_MIN_SHARE * len(ring) \
+                and corners.count(colour) == 4 \
+                and inside.count(colour) <= RING_MAX_INSIDE * len(inside):
+            return colour
+    return ""
 
 
 def _lattice_on(crop: "Image.Image", start: BoardLayout) -> Lattice:
@@ -1139,7 +1535,8 @@ def _lattice_on(crop: "Image.Image", start: BoardLayout) -> Lattice:
 
 def occupied_cells(layout: BoardLayout) -> int:
     """Cells that hold a block or a blocker."""
-    return layout.rows * layout.cols - layout.empty_cells
+    outside = sum(row.count(OUTSIDE_CELL) for row in layout.cells)
+    return layout.rows * layout.cols - layout.empty_cells - outside
 
 
 def cleared_cells(start: BoardLayout, end: BoardLayout) -> Optional[int]:
@@ -1155,6 +1552,22 @@ def same_layout(first: BoardLayout, second: BoardLayout) -> bool:
     """True when two layouts show the same board (used to wait until the board holds still)."""
     return (first.rows, first.cols, first.cells) == (second.rows, second.cols, second.cells) \
         and first.rows > 0
+
+
+# Two crops show the same still picture when at most this share of the pixels differs by more
+# than codec noise (EDGE_MIN_STEP). One cell of a 20 x 20 board is 0.0025; still frames of
+# compressed recordings measured 0.0005 at most.
+STILL_MAX_SHARE = 0.001
+
+
+def same_picture(first_path: str, second_path: str) -> bool:
+    """True when nothing moved between two crops of the same box."""
+    with Image.open(first_path) as first, Image.open(second_path) as second:
+        if first.size != second.size:
+            return False
+        step = np.abs(np.asarray(first.convert("RGB")).astype(int)
+                      - np.asarray(second.convert("RGB"))).max(axis=2)
+    return float((step > EDGE_MIN_STEP).mean()) <= STILL_MAX_SHARE
 
 
 def write_schematic(layout: BoardLayout, path: str, icons: Dict[str, "Image.Image"]) -> str:

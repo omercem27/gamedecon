@@ -18,7 +18,7 @@ series is cleaned, on times and never on line counts:
 """
 from collections import Counter, defaultdict
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Sequence
+from typing import Callable, Dict, List, Optional, Sequence
 
 from .classify import texts_in_box
 from .model import CounterReading, Frame, Text
@@ -31,6 +31,8 @@ VISIBLE_SHARE = 0.5
 
 # Statuses whose reading holds a usable number.
 VALUE_STATUSES = ("ok", "repaired")
+# Statuses of a number that cleaning found not to be the balance at that moment.
+REJECTED_STATUSES = ("spike_removed", "stale", "out_of_order")
 
 
 @dataclass
@@ -60,12 +62,17 @@ def read_one(frame: Frame, rule: CounterRule, min_conf: float) -> CounterReading
         return reading
     box = rule.box_on(frame.screen)
     inside = _sorted_texts(texts_in_box(frame.texts, box))
+    if not inside and rule.zoom:         # only an empty box: a reading is never replaced
+        inside = _sorted_texts(texts_in_box(frame.enlarged.get(rule.name, []), box))
     if not inside:
         reading.status = "missing"
         return reading
     confident = [text for text in inside if text.conf >= min_conf]
     status = "low_confidence" if not confident else "unparsed"
-    if confident and rule.pattern is not None and not any(
+    # With "zoom", a lone "O" stands for the "0" that a pattern with {number} asks for.
+    zero = (rule.zoom and rule.pattern is not None and _is_lone_zero(inside, confident, rule)
+            and rule.pattern.regex.search("0") is not None)
+    if confident and rule.pattern is not None and not zero and not any(
             rule.pattern.regex.search(fold_cyrillic_lookalikes(text.s)) for text in confident):
         # Nothing in the box matches the counter's pattern at all: something else passes
         # through the box (a sign in the game world), the counter is not shown here.
@@ -115,12 +122,15 @@ def _is_lone_zero(inside: Sequence[Text], confident: Sequence[Text], rule: Count
 
 def visible_screens(rule: CounterRule, frames: Sequence[Frame],
                     readings: Sequence[CounterReading]) -> List[str]:
-    """The screens on which a counter is expected (declared, or learned from the data)."""
+    """The screens on which a counter is expected (declared, or learned from the data; a frame
+    that may be a misread, `restored`, teaches nothing)."""
     if rule.screens is not None:
         return list(rule.screens)
     lines: Counter = Counter()
     read: Counter = Counter()
     for frame, reading in zip(frames, readings):
+        if frame.restored:
+            continue
         lines[frame.screen] += 1
         if reading.status in VALUE_STATUSES:
             read[frame.screen] += 1
@@ -221,35 +231,127 @@ def _held_until_next_ms(hold: _Hold, following: _Hold) -> int:
 
 # A page that shows a balance may first show the balance of its last visit for a moment.
 STALE_GAP_MS = 1000      # the counter was not seen for at least this long before ...
-STALE_MAX_MS = 1500      # ... and the old value shows for at most this long
+STALE_MAX_MS = 1500      # ... and the old value shows for at most this long ("stale_ms")
 
 
-def remove_stale(holds: List[_Hold]) -> List[_Hold]:
+def _climb_end(holds: Sequence[_Hold], number: int, target: float, settle_ms: int) -> int:
+    """The hold a count-up that starts at `number` reaches: `target` or its last step."""
+    while (number + 1 < len(holds) and holds[number].value < target
+           and holds[number + 1].value > holds[number].value
+           and _held_until_next_ms(holds[number], holds[number + 1]) < settle_ms):
+        number += 1
+    return number
+
+
+# Says whether a balance may fall between two readings for a reason of its own (a reset, or a
+# pause between two recording files): (counter, last reading before, first reading after).
+FallAllowed = Callable[[str, CounterReading, CounterReading], bool]
+
+
+def _may_fall(counter: str, before: _Hold, hold: _Hold, may_fall: Optional[FallAllowed]) -> bool:
+    return may_fall is not None and may_fall(counter, before.readings[-1], hold.readings[0])
+
+
+def remove_stale(holds: List[_Hold], max_ms: int = STALE_MAX_MS,
+                 settle_ms: Optional[int] = None, counter: str = "",
+                 may_fall: Optional[FallAllowed] = None) -> List[_Hold]:
     """Drop an old balance shown for a moment when a screen opens.
 
     Narrow on purpose, so no real spend is lost: the value must come right after the counter
-    was hidden, last at most STALE_MAX_MS, dip below the balances on both sides while the
+    was hidden, last at most `max_ms`, dip below the balances on both sides while the
     balance goes on rising (a reset or a spend never does that), and be exactly a balance read
-    earlier in the session (not the one just before)."""
+    earlier in the session (not the one just before). A fall that `may_fall` allows is never
+    an old balance, however short: after a reset the balance is 0 again, as it was at the start.
+
+    With `settle_ms` (rules that set "stale_ms" themselves) the page may also count up from the
+    old balance, and may end at the balance from before instead of above it."""
     kept: List[_Hold] = []
     seen: set = set()
+    skip_to = 0                        # the steps of a count-up from an old balance go with it
     for number, hold in enumerate(holds):
+        if number < skip_to:
+            continue
         before = kept[-1] if kept else None
-        after = holds[number + 1] if number + 1 < len(holds) else None
+        last = number + 1
+        if before is not None and settle_ms is not None and last < len(holds):
+            last = _climb_end(holds, last, before.value, settle_ms)
+        after = holds[last] if last < len(holds) else None
         stale = (before is not None and after is not None
                  and hold.readings[0].frame.session_ms - before.readings[-1].frame.session_ms
                  >= STALE_GAP_MS
-                 and hold.duration_ms <= STALE_MAX_MS
-                 and hold.value < before.value < after.value
-                 and hold.value in seen)
+                 and hold.duration_ms <= max_ms
+                 and (hold.value < before.value < after.value
+                      or settle_ms is not None and hold.value < before.value == after.value)
+                 and hold.value in seen
+                 and not _may_fall(counter, before, hold, may_fall))
         if stale:
-            for reading in hold.readings:
-                reading.status = "stale"
-                reading.value = before.value
-            before.readings += hold.readings
+            for old in holds[number:last]:
+                for reading in old.readings:
+                    reading.status = "stale"
+                    reading.value = before.value
+                before.readings += old.readings
+            skip_to = last
             continue
         if kept:
             seen.add(kept[-1].value)
+        if before is not None and before.value == hold.value:
+            before.readings += hold.readings
+            before.duration_ms += hold.duration_ms
+        else:
+            kept.append(hold)
+    return kept
+
+
+def _is_misread_high(counter: str, high: _Hold, following: Sequence[_Hold], settle_ms: int,
+                     may_fall: Optional[FallAllowed]) -> bool:
+    """True when the lower values after a high one show that the high one was misread: the
+    balance goes on rising below it (at least two values that stay for `settle_ms`) and shows
+    there for longer than the high value did. A balance that later goes on from the high value,
+    not from the lower ones, confirms it."""
+    shown_ms = 0
+    tops: List[float] = []             # the rising values below the high one
+    for number, low in enumerate(following):
+        if _may_fall(counter, high, low, may_fall):
+            break
+        if low.value >= high.value:
+            if tops and low.value - high.value < high.value - tops[-1]:
+                return False
+            break
+        stays_ms = (_held_until_next_ms(low, following[number + 1])
+                    if number + 1 < len(following) else low.duration_ms)
+        if stays_ms < settle_ms:                     # a step of a count-up
+            continue
+        shown_ms += low.duration_ms
+        if not tops or low.value > tops[-1]:
+            tops.append(low.value)
+    return len(tops) > 1 and shown_ms > high.duration_ms
+
+
+def remove_falls(counter: str, holds: List[_Hold], may_fall: Optional[FallAllowed],
+                 settle_ms: int) -> List[_Hold]:
+    """For a counter that can only rise: drop every value below the balance before it. Two
+    messages with the balance can come in the wrong order; the later one is then the older.
+    When it is the high value that was misread, that one is dropped instead."""
+    kept: List[_Hold] = []
+    trusted: Optional[_Hold] = None    # a high value that the lower ones did not contradict
+    for number, hold in enumerate(holds):
+        while (kept and kept[-1] is not trusted and hold.value < kept[-1].value
+               and not _may_fall(counter, kept[-1], hold, may_fall)):
+            if not _is_misread_high(counter, kept[-1], holds[number:], settle_ms, may_fall):
+                trusted = kept[-1]
+                break
+            high = kept.pop()
+            for reading in high.readings:
+                if reading.status in VALUE_STATUSES:
+                    reading.status = "out_of_order"
+                reading.value = kept[-1].value if kept else None
+        before = kept[-1] if kept else None
+        if before is not None and hold.value < before.value and not _may_fall(
+                counter, before, hold, may_fall):
+            for reading in hold.readings:
+                reading.status = "out_of_order"
+                reading.value = before.value
+            continue
         if before is not None and before.value == hold.value:
             before.readings += hold.readings
             before.duration_ms += hold.duration_ms
@@ -305,7 +407,8 @@ def read_counters(frames: Sequence[Frame], rules: Rules) -> Dict[str, List[Count
 
 
 def counter_changes(readings: Dict[str, List[CounterReading]], frames: Sequence[Frame],
-                    rules: Rules) -> Dict[str, List[Change]]:
+                    rules: Rules, may_fall: Optional[FallAllowed] = None
+                    ) -> Dict[str, List[Change]]:
     """Clean every series (spikes, animations) and return its value changes."""
     durations = {frame.file + frame.video: frame.duration_ms for frame in frames}
     steps = [frame.duration_ms for frame in frames if frame.duration_ms > 0]
@@ -314,11 +417,17 @@ def counter_changes(readings: Dict[str, List[CounterReading]], frames: Sequence[
                     else default_spike_max_ms(step_ms))
     animations = {rule.name: rule.animation if rule.kind == "currency" else "none"
                   for rule in rules.counters_to_read()}
+    currencies = {rule.name: rule for rule in rules.counters if rule.kind == "currency"}
     result: Dict[str, List[Change]] = defaultdict(list)
     for name, series in readings.items():
         holds = remove_spikes(_holds(series, durations), spike_max_ms)
-        if animations.get(name) != "none":       # currencies only
-            holds = remove_stale(holds)
+        rule = currencies.get(name)
+        if rule is not None and rule.stale_ms is not None:
+            holds = remove_stale(holds, rule.stale_ms, rules.settle_ms, name, may_fall)
+        elif animations.get(name) != "none":     # currencies only
+            holds = remove_stale(holds, counter=name, may_fall=may_fall)
+        if rule is not None and rule.only_rises:
+            holds = remove_falls(name, holds, may_fall, rules.settle_ms)
         result[name] = changes_from_holds(name, holds, animations.get(name, "none"),
                                           rules.settle_ms)
     return dict(result)

@@ -11,7 +11,7 @@
 # No -suppress-warnings: every tool must compile without warnings.
 SWIFTC ?= swiftc -O
 COMMON = $(wildcard swift/common/*.swift)
-TOOLS = bin/scan bin/grab bin/clip bin/audio bin/extract bin/ocr
+TOOLS = bin/scan bin/grab bin/clip bin/audio bin/extract bin/ocr bin/zoom
 DEMO_VIDEOS = demo/demo_part1.mp4 demo/demo_part2.mp4
 DEMO_RULES = examples/rules.example.json
 

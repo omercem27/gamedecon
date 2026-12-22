@@ -55,32 +55,35 @@ func writeImageFile(_ image: CGImage, to url: URL, format: ImageFormat, quality:
 private let bytesPerPixel = 4
 
 /// An upright image holding exactly the decoded pixel values of a 32BGRA frame. A frame that is
-/// stored sideways is turned pixel by pixel, so no value changes on the way.
-func makeImage(from buffer: CVPixelBuffer, rotation: Rotation) throws -> CGImage {
+/// stored sideways is turned pixel by pixel, so no value changes on the way. With `displayRect` only
+/// that rectangle of the displayed picture is copied; it must lie inside the frame.
+func makeImage(from buffer: CVPixelBuffer, rotation: Rotation, displayRect: PixelRect? = nil) throws -> CGImage {
   CVPixelBufferLockBaseAddress(buffer, .readOnly)
   defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
   let storedWidth = CVPixelBufferGetWidth(buffer)
   let storedHeight = CVPixelBufferGetHeight(buffer)
   let size = rotation.displaySize(storedWidth: storedWidth, storedHeight: storedHeight)
+  let rect = displayRect ?? PixelRect(left: 0, top: 0, width: size.width, height: size.height)
   guard let base = CVPixelBufferGetBaseAddress(buffer) else {
     throw ToolFailure(message: "a decoded frame has no pixel data.", code: ExitCode.media)
   }
   let storedRowBytes = CVPixelBufferGetBytesPerRow(buffer)
-  var pixels = Data(count: size.width * size.height * bytesPerPixel)
+  var pixels = Data(count: rect.width * rect.height * bytesPerPixel)
   pixels.withUnsafeMutableBytes { (raw: UnsafeMutableRawBufferPointer) in
     let destination = raw.bindMemory(to: UInt32.self)
-    for y in 0..<size.height {
-      for x in 0..<size.width {
-        let stored = rotation.storedPoint(displayX: x, displayY: y, displayWidth: size.width, displayHeight: size.height)
+    for y in 0..<rect.height {
+      for x in 0..<rect.width {
+        let stored = rotation.storedPoint(displayX: rect.left + x, displayY: rect.top + y,
+                                          displayWidth: size.width, displayHeight: size.height)
         let offset = stored.y * storedRowBytes + stored.x * bytesPerPixel
-        destination[y * size.width + x] = base.load(fromByteOffset: offset, as: UInt32.self)
+        destination[y * rect.width + x] = base.load(fromByteOffset: offset, as: UInt32.self)
       }
     }
   }
   let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
   guard let provider = CGDataProvider(data: pixels as CFData),
-        let image = CGImage(width: size.width, height: size.height, bitsPerComponent: 8,
-                            bitsPerPixel: 8 * bytesPerPixel, bytesPerRow: size.width * bytesPerPixel,
+        let image = CGImage(width: rect.width, height: rect.height, bitsPerComponent: 8,
+                            bitsPerPixel: 8 * bytesPerPixel, bytesPerRow: rect.width * bytesPerPixel,
                             space: colorSpace(of: buffer), bitmapInfo: bitmapInfo, provider: provider,
                             decode: nil, shouldInterpolate: false, intent: .defaultIntent) else {
     throw ToolFailure(message: "cannot turn a decoded frame into an image.", code: ExitCode.media)

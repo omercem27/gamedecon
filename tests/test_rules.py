@@ -55,6 +55,18 @@ class RulesTest(unittest.TestCase):
         config = dict(RULES_CONFIG, menu_screens=["home", "complete"])
         self.assertTrue(problems_of(config))
 
+    def test_next_level_is_win_is_checked(self):
+        level = RULES_CONFIG["level"]
+        self.assertFalse(make_rules().level.next_level_is_win)
+        rules = make_rules(level=dict(level, next_level_is_win=True))
+        self.assertTrue(rules.level.next_level_is_win)
+        self.assertEqual(rules.warnings, make_rules().warnings)
+        problems = problems_of(dict(RULES_CONFIG, level=dict(level, next_level_is_win="yes")))
+        self.assertEqual(len(problems), 1)
+        self.assertIn("next_level_is_win", problems[0])
+        for useless in ({"next_level_is_win": True}, {"none": True, "next_level_is_win": True}):
+            self.assertIn("next_level_is_win", " ".join(make_rules(level=useless).warnings))
+
     def test_unknown_metric_source_is_an_error(self):
         config = dict(RULES_CONFIG, level_metrics=[{"header": "X", "source": "nonsense"}])
         self.assertEqual(len(problems_of(config)), 1)
@@ -69,6 +81,38 @@ class RulesTest(unittest.TestCase):
         # A comma would break the workbook's drop-down list.
         self.assertEqual(len(problems_of(dict(RULES_CONFIG,
                                               difficulty={"labels": {"A,B": ["X"]}}))), 1)
+
+    def test_the_keys_of_a_balance_are_checked(self):
+        def with_coins(**keys):
+            return dict(RULES_CONFIG, counters=[dict(RULES_CONFIG["counters"][0], **keys),
+                                                RULES_CONFIG["counters"][1]])
+        rules = parse_rules(with_coins(stale_ms=4000, only_rises=True), base_dir=ROOT)
+        self.assertEqual((rules.counters[0].stale_ms, rules.counters[0].only_rises), (4000, True))
+        plain = make_rules().counters[0]
+        self.assertEqual((plain.stale_ms, plain.only_rises), (None, False))
+        self.assertIn("between 0 and 10000", " ".join(problems_of(with_coins(stale_ms=60000))))
+        self.assertIn("true or false", " ".join(problems_of(with_coins(only_rises="yes"))))
+        timer = dict(RULES_CONFIG["counters"][1], stale_ms=4000)
+        self.assertIn('"stale_ms" is only used', " ".join(make_rules(counters=[timer], boosters=[])
+                                                          .warnings))
+
+    def test_a_reward_popup_is_checked(self):
+        def problems(*rewards):
+            popups = [{"name": "won", "text": ["^YOU WON$"], "box": [0.0, 0.3, 1.0, 0.7],
+                       "reward": reward} for reward in rewards]
+            return problems_of(dict(RULES_CONFIG, screens=popups + RULES_CONFIG["screens"]))
+        good = {"counter": "coins", "source": "wheel", "pattern": "^\\+({number})$",
+                "box": [0.0, 0.5, 1.0, 0.6]}
+        self.assertEqual(problems(good), [])
+        self.assertIn("timer", " ".join(problems(dict(good, counter="timer"))))
+        self.assertIn('Did you mean "coins"', " ".join(problems(dict(good, counter="coin"))))
+        for wrong in ({"counter": "coins"}, dict(good, source=""), dict(good, pattern="^x$"),
+                      dict(good, amount=5), "wheel", dict(good, box=[0, 0, 2, 1])):
+            self.assertEqual(len(problems(wrong)), 1, problems(wrong))
+        self.assertIn("two rewards", " ".join(problems(good, dict(good, source="gift"))))
+        rules = make_rules(screens=[{"name": "won", "text": ["^YOU WON$"], "box": [0, 0, 1, 0.1],
+                                     "reward": good}] + RULES_CONFIG["screens"])
+        self.assertIn(('screen "won" reward', (0.0, 0.5, 1.0, 0.6)), rules.rule_boxes())
 
     def test_underscore_keys_are_comments(self):
         config = dict(RULES_CONFIG, _comment="anything", _notes={"a": 1})
@@ -113,6 +157,22 @@ class RulesDocsTest(unittest.TestCase):
         with open(os.path.join(ROOT, "docs", "RULES.md"), encoding="utf-8") as handle:
             text = handle.read()
         self.assertEqual([key for key in _TOP_KEYS if "`%s`" % key not in text], [])
+
+    def test_the_frame_of_a_board_is_checked(self):
+        from gamedecon.rules import RulesError
+        frame = {"box": [0.1, 0.2, 0.9, 0.8], "frame_color": "#4C40ab", "frame_cells": 0.6,
+                 "empty_color": "#222050"}
+        board = make_rules(board=frame).board
+        self.assertEqual((board.frame_color, board.frame_cells, board.empty_color),
+                         ("#4c40ab", 0.6, "#222050"))
+        self.assertEqual(make_rules(board={"box": frame["box"]}).board.frame_color, "")
+        for change, said in (({"frame_cells": None}, '"frame_cells" is missing'),
+                             ({"empty_color": None}, "go together"),
+                             ({"frame_cells": 9}, "between 0.2 and 3"),
+                             ({"frame_color": "purple"}, 'must be written like "#d9433f"')):
+            with self.assertRaises(RulesError) as caught:
+                make_rules(board=dict(frame, **change))
+            self.assertIn(said, str(caught.exception))
 
     def test_two_screen_rules_with_one_name_are_noted(self):
         screens = RULES_CONFIG["screens"] + [

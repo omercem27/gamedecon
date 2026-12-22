@@ -67,11 +67,15 @@ key; `docs/DESIGN_RULES.md` how roles are used.
 - `level`, `counters` (currencies; a timer with `"format": "m:ss"`; `"animation": "both"` only
   if the game counts spends down; `boxes` when a counter sits elsewhere on some screens;
   `screens` when another number uses its box somewhere), `difficulty` (the game's own words, such as "Medium", are
-  fine), `reset_screens` (prestige or rebirth screens), `boosters`
+  fine), `reset_screens` (prestige or rebirth screens), `stale_ms` and `only_rises` on a
+  currency (false spends from an old balance; a balance nothing is bought with), `reward` on a
+  popup that names a reward and its amount, `boosters`
   (count_box and `count_pattern` `"x?\\s*({number})"`, overlay_text and overlay_box, a price
-  when a fixed coin drop comes with using it), `tutorial`, `board`, `level_metrics`.
+  when a fixed coin drop comes with using it; `"zoom": true` with `screens` when a small badge is
+  clearly on screen but its count is mostly not read), `tutorial`, `board`, `level_metrics`.
 - The `board` box must hold the **largest** board of the game and nothing else: look at the
-  first play frame of several levels before drawing it.
+  first play frame of several levels before drawing it. If the board sits in a thick frame and its
+  size changes per level, box the frame too and set `frame_color`, `frame_cells`, `empty_color`.
 - No `blockers` yet (their icons are cut in step 5).
 
 ### Recordings that start in the middle of the game
@@ -82,6 +86,9 @@ level number on screen, find the level of the first attempt on a menu or map fra
 `"level": {"first_level": <that number>}`; otherwise counting starts at 1. An attempt that is
 already running when the recording starts is flagged by GameDecon
 (`attempt_cut_by_recording`): its play time is incomplete, and the report must say so.
+
+If winning shows no win screen and the next level simply opens, set
+`"level": {..., "next_level_is_win": true}`; not in a game where a level can be picked or skipped.
 
 ### Games without levels (rewarded apps, idle games, hubs)
 
@@ -95,10 +102,12 @@ points for playing other games and watching ads). Then:
   with `"none": true` their time is play time, and no attempts are made;
 - declare every currency the app shows (points, coins, cash) as `currency` counters, with
   `"decimals": true` for cash shown in cents, and a countdown such as "0h:14m:30s" as a
-  `timer` with `"format": "h:m:s"`.
+  `timer` with `"format": "h:m:s"`;
+- set `reset_screens` on a currency that is taken away in cycles (coins turned into cash, a
+  prestige): the results then have a table with one row per cycle.
 
 The level sheet will then be empty, which is expected; time per screen, the economy and the
-coverage report are the results. Say so in the report.
+coverage report (and the cycles) are the results. Say so in the report.
 
 ## 4. Check and try, until clean
 
@@ -125,7 +134,9 @@ skipped when the disk would get too full. On long recordings check the free spac
 `--clips none` skips them.
 
 Read its coverage report. `layout_uncertain` with "the board seems to continue past the ...
-edge of the board box" means the board box is too small: widen it and run again. For blocker
+edge of the board box" means the board box is too small: widen it and run again. "runs on in one
+colour" or "may be a frame" means it is not cells: do not widen for it. For a thick frame set the
+three frame keys (step 3). For blocker
 icons: `python3 -m gamedecon frame RECORDING TIME --rules RULES --board-cell ROW,COL --out
 GAME/icons/<name>.png`, add them to `blockers` in RULES, run `analyze` again.
 

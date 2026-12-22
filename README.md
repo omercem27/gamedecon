@@ -72,6 +72,9 @@ a summary of the recording and a draft rules file.
 
 - Read the **Coverage** sheet first: it lists every place GameDecon could not read or had to
   assume, with the time in the video.
+- Before you share results: `ocr.jsonl`, `zoom.jsonl`, `frames.csv`, `discovery/`, `agent/`, and
+  the frames, sheets and clips hold everything the screen showed, phone notifications
+  included; do not share those.
 - Open a contact sheet in `out/sheets/`: twelve frames of one attempt, each labelled with its
   time.
 - Click a level number in the workbook to play its clip (or open `out/clips.html`).

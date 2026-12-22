@@ -22,6 +22,7 @@ from .audio import confirm_results
 from .classify import classify_frames
 from .counters import read_counters
 from .coverage import build_coverage, coverage_lines
+from .cycles import reset_cycles
 from .data import load_scan, timecode
 from .economy import build_events, currency_totals
 from .features import add_price_uses, board_requests, build_rows, fill_attempts, play_frames
@@ -33,6 +34,8 @@ from .sheets import sheet_frames, write_contact_sheets
 from .summary import build_summary
 from .timeline import build_timeline
 from .tools import ScanSettings, ToolError, scan_videos
+from .zoom import CACHE_FILE as ZOOM_FILE
+from .zoom import read_enlarged
 
 Say = Callable[[str], None]
 
@@ -98,7 +101,7 @@ def clear_run(out_dir: str) -> None:
     """Remove everything an earlier run wrote into the folder (--fresh)."""
     for name in RUN_FOLDERS:
         shutil.rmtree(os.path.join(out_dir, name), ignore_errors=True)
-    for name in ("ocr.jsonl", MANIFEST, EVIDENCE_LEDGER, REGIONS_FILE) + OUTPUT_FILES:
+    for name in ("ocr.jsonl", MANIFEST, EVIDENCE_LEDGER, REGIONS_FILE, ZOOM_FILE) + OUTPUT_FILES:
         path = os.path.join(out_dir, name)
         if os.path.exists(path):
             os.remove(path)
@@ -358,7 +361,8 @@ class _Analyzer:
             self.missing(problem, "Board layouts")
             return {}
         from .icons import load_icons
-        from .layout import analyse_board, cleared_cells, same_layout, write_schematic
+        from .layout import (analyse_board, cleared_cells, same_layout, same_picture,
+                             write_schematic)
         icons = load_icons(rules.blockers)
         thresholds = {blocker.name: blocker.match_threshold for blocker in rules.blockers}
         requests = board_requests(timeline, self.scan.frames, rules)
@@ -377,8 +381,10 @@ class _Analyzer:
                 layout.image = os.path.relpath(path, self.out_dir)
                 return layout
 
-            start = self.settled_layout([analyse(request.frame) for request in starts],
-                                        same_layout)
+            start = self.settled_layout(
+                [analyse(request.frame) for request in starts], same_layout,
+                lambda first, second: same_picture(os.path.join(self.out_dir, first.image),
+                                                   os.path.join(self.out_dir, second.image)))
             if start is None:
                 continue
             attempt.layout = start
@@ -405,9 +411,12 @@ class _Analyzer:
         return {"icons": icons}
 
     @staticmethod
-    def settled_layout(layouts: Sequence[Optional[BoardLayout]], same: Callable[..., bool]
-                       ) -> Optional[BoardLayout]:
-        """The first layout equal to the next one (the board holds still); else the last."""
+    def settled_layout(layouts: Sequence[Optional[BoardLayout]], same: Callable[..., bool],
+                       still: Callable[..., bool]) -> Optional[BoardLayout]:
+        """The first layout equal to the next one (the board holds still); else the last.
+
+        `still` compares the pictures: only a board that really changed did not hold still.
+        """
         found = [layout for layout in layouts if layout is not None]
         for first, second in zip(found, found[1:]):
             if same(first, second) and first.confidence == "high":
@@ -415,8 +424,10 @@ class _Analyzer:
         if not found:
             return None
         last = found[-1]
-        if len(found) > 1:
-            last.flag("the board did not hold still at the start of the attempt", "medium")
+        if len(found) > 1 and last.cells != found[-2].cells:
+            last.flag("the board was read in two ways although it did not move"
+                      if still(found[-2], last) else
+                      "the board did not hold still at the start of the attempt", "medium")
         return last
 
     # Icons.
@@ -591,6 +602,7 @@ def analyze(out_dir: str, rules_path: str, author: str = "", ocr_path: str = "",
 
     classify_frames(scan.frames, rules)
     timeline = build_timeline(scan, rules)
+    worker.items += read_enlarged(scan.frames, scan.videos, rules, out_dir, say)
     readings = read_counters(scan.frames, rules)
     facts = fill_attempts(timeline, scan.frames, readings, rules)
     events = build_events(readings, scan.frames, timeline, scan.videos, facts.booster_uses, rules)
@@ -614,7 +626,8 @@ def analyze(out_dir: str, rules_path: str, author: str = "", ocr_path: str = "",
     coverage = build_coverage(scan, timeline, readings, events, worker.items, rules)
     summary = build_summary(analysis_id(ocr_path, rules_path), scan, timeline,
                             currency_totals(events, readings, timeline, rules), coverage,
-                            unmatched_screen=rules.default)
+                            unmatched_screen=rules.default,
+                            cycles=reset_cycles(scan.frames, timeline, readings, events, rules))
     analysis = Analysis(videos=scan.videos, frames=scan.frames, timeline=timeline,
                         readings=readings, events=events, levels=levels, blockers=blockers,
                         boosters=boosters, metric_columns=columns, coverage=coverage,

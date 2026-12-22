@@ -105,18 +105,23 @@ _TOP_KEYS = (
     "regions", "counters", "difficulty", "boosters", "blockers", "tutorial", "board",
     "level_metrics", "level_metrics_title", "audio", "reset_screens",
 )
-_LEVEL_KEYS = ("pattern", "box", "first_level", "none")
-_SCREEN_KEYS = ("name", "text", "box", "only_without_level", "all")
+_LEVEL_KEYS = ("pattern", "box", "first_level", "none", "next_level_is_win")
+_SCREEN_KEYS = ("name", "text", "box", "only_without_level", "all", "reward")
+_REWARD_KEYS = ("counter", "source", "pattern", "box")
 _REGION_KEYS = ("name", "box")
 _COUNTER_KEYS = ("name", "box", "kind", "pattern", "format", "decimals", "suffixes", "screens",
-                 "animation", "reset_screens", "boxes")
+                 "animation", "reset_screens", "boxes", "stale_ms", "only_rises", "zoom")
 _DIFFICULTY_KEYS = ("box", "default", "labels")
 _BOOSTER_KEYS = ("name", "type", "icon_box", "count_box", "count_pattern", "overlay_text",
-                 "overlay_box", "price", "design_purpose", "screens")
+                 "overlay_box", "price", "design_purpose", "screens", "zoom")
 _PRICE_KEYS = ("counter", "amount")
 _BLOCKER_KEYS = ("name", "icon", "placement", "description", "match_threshold")
 _TUTORIAL_KEYS = ("screens", "box")
-_BOARD_KEYS = ("box", "rows", "cols", "max_colors", "colors")
+_BOARD_KEYS = ("box", "rows", "cols", "max_colors", "colors", "frame_color", "frame_cells",
+               "empty_color")
+_BOARD_FRAME_KEYS = {"frame_color": "the colour of the frame around the board",
+                     "frame_cells": "how thick the frame is, in cells",
+                     "empty_color": "the colour of an empty cell"}
 _METRIC_KEYS = ("header", "source", "highlight_at_or_below")
 _AUDIO_KEYS = ("window_ms", "spike_ratio", "min_rms", "confirm_within_ms")
 
@@ -126,6 +131,12 @@ _HEX_COLOR = re.compile(r"#[0-9a-fA-F]{6}")
 _LEVEL_PATTERN_EXAMPLE = "^Level\\s*(\\d+)"
 _NUMBER_PATTERN_EXAMPLE = "x\\s*({number})"
 _ESCAPED_SIGN_EXAMPLE = "WHAT\\?"
+
+# An old balance shown for longer than this is not a page catching up any more: a larger
+# "stale_ms" would start to hide real spends.
+MAX_STALE_MS = 10000
+# How a popup writes the amount of a reward when its "reward" gives no pattern ("+50,000").
+DEFAULT_REWARD_PATTERN = "^\\+?\\s*({number})"
 
 
 class RulesError(Exception):
@@ -184,6 +195,23 @@ class LevelRule:
     # The game has no levels at all (a hub or rewarded app): play screens count as play time,
     # but no attempts and no level rows are made. Only when the rules say so.
     none: bool = False
+    # An attempt that ends without a result screen because the next level opened is a win.
+    # Only when the rules say so: other games let the player pick or skip a level.
+    next_level_is_win: bool = False
+
+
+@dataclass
+class RewardRule:
+    """What a reward popup says: which counter it adds to, where the reward comes from and,
+    when `pattern` or `box` is set, how much it is."""
+    counter: str
+    source: str
+    pattern: Optional[TextPattern] = None  # its first group captures the amount
+    box: Optional[Box] = None              # where the amount is; None = anywhere on the frame
+
+    def shows_amount(self) -> bool:
+        """True when the rules say how to read the amount on the popup."""
+        return self.pattern is not None
 
 
 @dataclass
@@ -197,6 +225,7 @@ class ScreenRule:
     box: Optional[Box] = None            # only texts whose centre lies here count
     only_without_level: bool = False     # skip this rule on frames that show a level number
     match_all: bool = False              # rules key "all": every pattern must match
+    reward: Optional[RewardRule] = None  # this screen is a popup that names a reward
 
 
 @dataclass
@@ -224,6 +253,9 @@ class CounterRule:
     # A box per screen, for a counter that sits elsewhere on some screens; `box` is used on
     # every other screen.
     boxes: Dict[str, Box] = field(default_factory=dict)
+    stale_ms: Optional[int] = None       # how long an old balance may show; None = the default
+    only_rises: bool = False             # nothing can be bought with it: it never falls
+    zoom: bool = False                   # read the box again, enlarged, where it holds no text
 
     def box_on(self, screen: str) -> Optional[Box]:
         """Where this counter is on a screen."""
@@ -285,6 +317,7 @@ class BoosterRule:
     # The screens where the count is shown; None = learned from the recording. Small badges
     # are not read on every frame, so learning can throw good readings away: declare them.
     screens: Optional[List[str]] = None
+    zoom: bool = False                   # read count_box again, enlarged, where it holds no text
 
     def counter_name(self) -> str:
         """The name under which this booster's count is read as a counter."""
@@ -295,7 +328,8 @@ class BoosterRule:
         if self.count_box is None and self.count_pattern is None:
             return None
         return CounterRule(name=self.counter_name(), kind="other", box=self.count_box,
-                           pattern=self.count_pattern, suffixes="", screens=self.screens)
+                           pattern=self.count_pattern, suffixes="", screens=self.screens,
+                           zoom=self.zoom)
 
 
 @dataclass
@@ -324,6 +358,9 @@ class BoardRule:
     cols: Optional[int] = None
     max_colors: int = DEFAULT_MAX_COLORS
     colors: Dict[str, str] = field(default_factory=dict)  # colour name -> "#rrggbb"
+    frame_color: str = ""        # "#rrggbb" of a frame drawn around the board, "" = no frame
+    frame_cells: float = 0.0     # how thick that frame is, in cells
+    empty_color: str = ""        # "#rrggbb" of an empty cell inside the frame
 
 
 @dataclass
@@ -434,6 +471,8 @@ class Rules:
         candidates: List[Tuple[str, Optional[Box]]] = [("level", self.level.box)]
         for screen in self.screens:
             candidates.append(('screen "%s"' % screen.name, screen.box))
+            if screen.reward is not None:
+                candidates.append(('screen "%s" reward' % screen.name, screen.reward.box))
         for counter in self.counters:
             candidates.append(('counter "%s"' % counter.name, counter.box))
             for screen, box in counter.boxes.items():
@@ -472,6 +511,9 @@ class Rules:
         for screen in self.screens:
             if screen.text and screen.box is None:
                 names.append('screen "%s"' % screen.name)
+            if screen.reward is not None and screen.reward.shows_amount() \
+                    and screen.reward.box is None:
+                names.append('screen "%s" reward' % screen.name)
         for counter in self.counters:
             if counter.box is None and not counter.boxes:
                 names.append('counter "%s"' % counter.name)
@@ -574,6 +616,7 @@ def parse_rules(config: object, base_dir: str = "", path: str = "") -> Rules:
     _load_roles(top, rules, problems)
     rules.regions = _load_regions(top, problems)
     rules.counters = _load_counters(top, rules, problems)
+    _check_rewards(rules, problems)
     rules.difficulty = _load_difficulty(top, problems)
     rules.boosters = _load_boosters(top, rules, problems)
     rules.board = _load_board(top, problems)
@@ -950,10 +993,14 @@ def _load_level(top: _Section, problems: _Problems) -> LevelRule:
     rule = LevelRule(pattern=section.pattern("pattern", group_example=_LEVEL_PATTERN_EXAMPLE),
                      box=section.box("box"),
                      first_level=section.integer("first_level", DEFAULT_FIRST_LEVEL),
-                     none=section.boolean("none"))
+                     none=section.boolean("none"),
+                     next_level_is_win=section.boolean("next_level_is_win"))
     if rule.none and (rule.pattern is not None or section.has("first_level")):
         section.warn('"none": true means the game has no levels; "pattern" and "first_level" '
                      'are not used.')
+    if rule.next_level_is_win and (rule.none or rule.pattern is None):
+        section.warn('"next_level_is_win" does nothing here: it needs the level number, so a '
+                     '"pattern" and no "none": true.')
     return rule
 
 
@@ -965,7 +1012,8 @@ def _load_screens(top: _Section, problems: _Problems) -> List[ScreenRule]:
         rule = ScreenRule(name=section.text("name"), text=section.patterns("text"),
                           box=section.box("box"),
                           only_without_level=section.boolean("only_without_level"),
-                          match_all=section.boolean("all"))
+                          match_all=section.boolean("all"),
+                          reward=_load_reward(section))
         if section.values.get("text", []) == []:
             section.warn('it has no "text" patterns, so it can never match.')
         screens.append(rule)
@@ -975,6 +1023,47 @@ def _load_screens(top: _Section, problems: _Problems) -> List[ScreenRule]:
                       'one screen recognised in two ways (two boxes, two texts); if not, '
                       'check the spelling.' % (names.count(name), name))
     return screens
+
+
+def _load_reward(section: _Section) -> Optional[RewardRule]:
+    """A screen's "reward": {"counter": ..., "source": ..., "pattern": ..., "box": ...}."""
+    if not section.has("reward"):
+        return None
+    inner = _Section(section.values["reward"], '%s "reward"' % section.where, _REWARD_KEYS,
+                     section.problems)
+    if not isinstance(section.values["reward"], dict):
+        return None
+    named = inner.require("counter", "the name of the currency the reward is added to")
+    named = inner.require("source", "where the reward comes from, for example \"wheel\"") and named
+    pattern = inner.pattern("pattern", group_example=_NUMBER_PATTERN_EXAMPLE)
+    if inner.has("box") and not inner.has("pattern"):
+        pattern = inner.compile("pattern", DEFAULT_REWARD_PATTERN)
+    reward = RewardRule(counter=inner.text("counter"), source=inner.text("source").strip(),
+                        pattern=pattern, box=inner.box("box"))
+    if named and isinstance(inner.values["source"], str) and not reward.source:
+        inner.error('"source" must not be empty: it is the name shown in the economy.')
+    return reward if named else None
+
+
+def _check_rewards(rules: Rules, problems: _Problems) -> None:
+    """Every "reward" must add to a declared currency, and one popup can name only one source
+    per currency."""
+    currencies = [counter.name for counter in rules.counters if counter.kind == "currency"]
+    seen: List[Tuple[str, str]] = []
+    for screen in rules.screens:
+        if screen.reward is None:
+            continue
+        where = 'Screen "%s" "reward"' % screen.name
+        if screen.reward.counter not in currencies:
+            problems.error(where, '"counter" names "%s", but there is no counter of kind '
+                           '"currency" with that name.%s' % (
+                               screen.reward.counter,
+                               _did_you_mean(screen.reward.counter, currencies)))
+        key = (screen.name, screen.reward.counter)
+        if key in seen:
+            problems.error(where, 'the screen "%s" has two rewards for the counter "%s"; give '
+                           'the two popups different screen names.' % key)
+        seen.append(key)
 
 
 def _load_thresholds(top: _Section, rules: Rules, problems: _Problems) -> None:
@@ -1049,7 +1138,13 @@ def _load_counter(section: _Section, rules: Rules) -> CounterRule:
         animation=section.choice("animation", COUNTER_ANIMATIONS, DEFAULT_COUNTER_ANIMATION),
         reset_screens=section.strings("reset_screens") if section.has("reset_screens") else None,
         boxes=_load_screen_boxes(section),
+        stale_ms=(int(section.number("stale_ms", 0, maximum=MAX_STALE_MS))
+                  if section.has("stale_ms") else None),
+        only_rises=section.boolean("only_rises"),
+        zoom=section.boolean("zoom"),
     )
+    if counter.zoom:
+        _check_zoom(section, section.has("box") or section.has("boxes"), '"box"')
     _check_screen_names(list(counter.boxes), "boxes", rules, section)
     _check_screen_names(counter.reset_screens or [], "reset_screens", rules, section)
     if section.values and not section.has("box") and not section.has("pattern") \
@@ -1059,10 +1154,23 @@ def _load_counter(section: _Section, rules: Rules) -> CounterRule:
     if section.has("animation") and counter.kind != "currency":
         section.warn('"animation" is only used by counters of kind "currency" and is ignored '
                      'here.')
+    for key in ("stale_ms", "only_rises"):
+        if section.has(key) and counter.kind != "currency":
+            section.warn('"%s" is only used by counters of kind "currency" and is ignored '
+                         'here.' % key)
     if section.has("format") and counter.kind != "timer":
         section.warn('"format" is only used by counters of kind "timer" and is ignored here.')
     _check_screen_names(counter.screens or [], "screens", rules, section)
     return counter
+
+
+def _check_zoom(section: _Section, has_box: bool, box_key: str) -> None:
+    """The enlarged reading has to know where to look, and on which frames."""
+    if not has_box:
+        section.error('"zoom" needs %s: the small area that is enlarged and read again.' % box_key)
+    if not section.values.get("screens"):
+        section.error('"zoom" needs "screens", the screens that show this number, so that only '
+                      'their frames are read again.')
 
 
 def _load_screen_boxes(section: _Section) -> Dict[str, Box]:
@@ -1137,7 +1245,10 @@ def _load_booster(section: _Section, rules: Rules, problems: _Problems) -> Boost
         overlay_box=section.box("overlay_box"),
         design_purpose=section.text("design_purpose"),
         screens=section.strings("screens") if section.has("screens") else None,
+        zoom=section.boolean("zoom"),
     )
+    if booster.zoom:
+        _check_zoom(section, section.has("count_box"), '"count_box"')
     _check_screen_names(booster.screens or [], "screens", rules, section)
     if booster.type and booster.type not in BOOSTER_TYPES:
         section.warn('the type "%s" is not one of %s; it is shown in the workbook as written.%s'
@@ -1182,9 +1293,28 @@ def _load_board(top: _Section, problems: _Problems) -> Optional[BoardRule]:
     rows = section.optional_integer("rows", minimum=1)
     cols = section.optional_integer("cols", minimum=1)
     max_colors = section.integer("max_colors", DEFAULT_MAX_COLORS, minimum=1)
+    frame_color, frame_cells, empty_color = _load_board_frame(section)
     if box is None:
         return None  # already reported; the other keys were still checked above
-    return BoardRule(box=box, rows=rows, cols=cols, max_colors=max_colors, colors=colors)
+    return BoardRule(box=box, rows=rows, cols=cols, max_colors=max_colors, colors=colors,
+                     frame_color=frame_color, frame_cells=frame_cells, empty_color=empty_color)
+
+
+def _load_board_frame(section: _Section) -> Tuple[str, float, str]:
+    """The three keys that describe a frame around the board; they only work together."""
+    if not any(section.has(key) for key in _BOARD_FRAME_KEYS):
+        return "", 0.0, ""
+    for key, why in _BOARD_FRAME_KEYS.items():
+        section.require(key, "%s; frame_color, frame_cells and empty_color go together" % why)
+    found = {}
+    for key in ("frame_color", "empty_color"):
+        value = section.text(key)
+        if section.has(key) and not _HEX_COLOR.fullmatch(value):
+            section.error('"%s" must be written like "#d9433f" (# and six digits from 0-9 and '
+                          'a-f), found %s.' % (key, _quote(value)))
+        found[key] = value.lower()
+    cells = section.number("frame_cells", 0.0, minimum=0.2, maximum=3.0)
+    return found["frame_color"], cells, found["empty_color"]
 
 
 def _load_blockers(top: _Section, rules: Rules, base_dir: str,

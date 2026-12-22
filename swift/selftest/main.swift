@@ -7,6 +7,7 @@
 // tests/test_tools.py. No video is needed.
 import Foundation
 import CoreMedia
+import CoreText
 import CoreVideo
 
 // MARK: - A minimal check runner
@@ -340,12 +341,91 @@ func checkPixelBuffers() {
     } else {
       expect(false, "the turned image has no pixel data")
     }
+    let part = try makeImage(from: buffer, rotation: .clockwise90,
+                             displayRect: PixelRect(left: 2, top: 3, width: 5, height: 4))
+    expectEqual([part.width, part.height], [5, 4], "a part of the displayed picture")
+    if let data = part.dataProvider?.data, let bytes = CFDataGetBytePtr(data) {
+      expectEqual([bytes[0], bytes[1]], [3, 17], "the part starts at displayed pixel 2,3")
+    }
   } catch {
     expect(false, "making an image threw \(error)")
   }
 }
 
 // MARK: - Run
+
+// MARK: - Enlarged reading
+
+/// A game screen with one small badge, and a number on it ("" = an empty badge).
+func badgeBuffer(_ number: String, font name: String) -> CVPixelBuffer? {
+  guard let buffer = makeTestBuffer(width: 240, height: 240) else { return nil }
+  CVPixelBufferLockBaseAddress(buffer, [])
+  defer { CVPixelBufferUnlockBaseAddress(buffer, []) }
+  let bitmapInfo = CGImageAlphaInfo.noneSkipFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+  guard let context = CGContext(data: CVPixelBufferGetBaseAddress(buffer), width: 240, height: 240, bitsPerComponent: 8,
+                                bytesPerRow: CVPixelBufferGetBytesPerRow(buffer), space: CGColorSpaceCreateDeviceRGB(),
+                                bitmapInfo: bitmapInfo) else { return nil }
+  context.setFillColor(red: 0.12, green: 0.1, blue: 0.3, alpha: 1)
+  context.fill(CGRect(x: 0, y: 0, width: 240, height: 240))
+  context.setFillColor(red: 0.87, green: 0.1, blue: 0.1, alpha: 1)
+  context.fill(CGRect(x: 106, y: 106, width: 28, height: 28))
+  let attributes: [CFString: Any] = [kCTFontAttributeName: CTFontCreateWithName(name as CFString, 20, nil),
+                                     kCTForegroundColorAttributeName: CGColor(red: 1, green: 1, blue: 1, alpha: 1)]
+  if let text = CFAttributedStringCreate(nil, number as CFString, attributes as CFDictionary) {
+    let line = CTLineCreateWithAttributedString(text)
+    let bounds = CTLineGetImageBounds(line, context)
+    context.textPosition = CGPoint(x: 120 - bounds.midX, y: 120 - bounds.midY)
+    CTLineDraw(line, context)
+  }
+  return buffer
+}
+
+func checkEnlargedReading() {
+  expectEqual(quarterTurns(of: CGVector(dx: 0.2, dy: 0.01), width: 400, height: 400), 0, "upright text")
+  expectEqual(quarterTurns(of: CGVector(dx: -0.2, dy: 0), width: 400, height: 400), 2, "text read upside down")
+  expectEqual(quarterTurns(of: CGVector(dx: 0.01, dy: 0.2), width: 400, height: 400), 1, "text read upwards")
+  expectEqual(quarterTurns(of: CGVector(dx: 0.2, dy: 0.3), width: 900, height: 100), 0, "directions are measured in pixels")
+  expectEqual(uprightText("6", quarterTurns: 0), "6", "upright text is kept as it is")
+  expectEqual(uprightText("9", quarterTurns: 2), "6", "a 9 read upside down is a 6")
+  expectEqual(uprightText("N", quarterTurns: 1), nil, "a 2 lying on its side is not believed")
+  expectEqual(uprightText("12", quarterTurns: 2), nil, "longer turned texts are not believed")
+  expectEqual(enlargedRect(for: NormalizedBox(x1: 0, y1: 0.5, x2: 0.4, y2: 0.6), marginShare: 0.15, frameWidth: 100,
+                           frameHeight: 100), PixelRect(left: 0, top: 44, width: 46, height: 22), "the margin stays in the frame")
+
+  func reading(_ string: String, clipped: Bool = false) -> [EnlargedText] {
+    return [EnlargedText(text: RecognizedText(string: string, x: 0, y: 0, width: 0.1, height: 0.1, confidence: 1,
+                                              direction: CGVector(dx: 0.1, dy: 0)), clipped: clipped)]
+  }
+  expect(agreedReading([reading("6")]) == nil, "one view alone is not enough")
+  expect(agreedReading([reading("6"), reading("9")]) == nil, "two different readings do not agree")
+  expectEqual(agreedReading([reading("3", clipped: true), reading("8"), reading("3")])?.first?.clipped, false,
+              "two views agree, and the one that saw the whole text is used")
+
+  // Vision itself, on drawn badges whose digits are about 15 pixels high.
+  let settings = RecognitionSettings(languages: ["en-US"], fast: false, minimumConfidence: 0.5)
+  let badge = NormalizedBox(x1: 0.44, y1: 0.41, x2: 0.56, y2: 0.59)
+  let empty = NormalizedBox(x1: 0.1, y1: 0.1, x2: 0.22, y2: 0.28)
+  // Round digits (0, 6, 8, 9) are not found in every typeface; they may stay unread, never be wrong.
+  let cases: [(number: String, font: String, box: NormalizedBox, expected: [String?])] = [
+    ("3", "ArialRoundedMTBold", badge, ["3"]), ("2", "ArialRoundedMTBold", badge, ["2"]),
+    ("12", "ArialRoundedMTBold", badge, ["12"]), ("0", "Impact", badge, ["0", nil]),
+    ("6", "Arial-Black", badge, ["6", nil]), ("9", "Verdana-Bold", badge, ["9", nil]),
+    ("", "ArialRoundedMTBold", badge, [nil]), ("3", "ArialRoundedMTBold", empty, [nil]),
+  ]
+  for item in cases {
+    guard let buffer = badgeBuffer(item.number, font: item.font) else {
+      expect(false, "could not draw a badge")
+      continue
+    }
+    do {
+      let texts = try readEnlarged(buffer, rotation: .none, box: item.box, settings: settings)
+      expect(texts.count < 2 && item.expected.contains(texts.first?.text.string),
+             "got \(texts.map { $0.text.string }) from the badge \"\(item.number)\" (\(item.font)), enlarged")
+    } catch {
+      expect(false, "reading a badge threw \(error)")
+    }
+  }
+}
 
 checkJSON()
 checkCompleteLines()
@@ -357,6 +437,7 @@ checkRotation()
 checkChangedCells()
 checkSkipRule()
 checkPixelBuffers()
+checkEnlargedReading()
 
 if failedChecks.isEmpty {
   print("selftest: \(checksRun) checks passed")

@@ -29,13 +29,14 @@ try:
 except ImportError:  # reported by write_workbook
     Workbook = None  # type: ignore[assignment,misc]
 
-from .columns import (LEVEL_TITLE, Table, attempts_table, coverage_table, economy_table,
+from .columns import (LEVEL_TITLE, Table, attempts_table, coverage_table, cycles_table, economy_table,
                       level_headers, level_values, screen_totals, screens_table)
 from .model import Analysis, MetricColumn, OverviewRow
 
 WORKBOOK_NAME = "deconstruction.xlsx"
 SHEET_NAMES = ("Introduction", "Level Design Deconstruction", "Level Blockers Overview",
                "Boosters Overview", "Summary", "Attempts", "Economy", "Screens", "Coverage")
+CYCLES_SHEET = "Cycles"           # after Economy, only when the summary has cycles
 
 # Colours (RRGGBB).
 HEADER_FILL = "999999"            # brief item 3: column headers on a grey fill
@@ -367,7 +368,8 @@ def build_overview(ws: object, title: str, headers: Sequence[str], rows: Sequenc
         description = row.description
         if row.description_source == "tutorial_popup":
             description = POPUP_DRAFT_PREFIX + description
-        middle = (row.kind, row.first_level) if kind_first else (row.first_level, row.kind)
+        level = row.first_level_cell()
+        middle = (row.kind, level) if kind_first else (level, row.kind)
         values = [None, row.name, middle[0], middle[1], description or None]
         for column, value in enumerate(values, 1):
             cell = put(ws, number, column, value)
@@ -440,6 +442,8 @@ def build_summary(ws: object, analysis: Analysis, coverage_report: Sequence[str]
                  ("%s typical continue price" % name, totals.typical_continue_price),
                  ("%s earned per minute of play" % name, totals.earned_per_play_minute),
                  ("%s spent per minute of play" % name, totals.spent_per_play_minute)]
+        rows += [("%s earned from %s" % (name, source), amount)
+                 for source, amount in (totals.earned_by_source or {}).items()]
     rows += [(key, value) for key, value in summary.coverage.items()]
     rows.append(("Analysis id", summary.analysis_id))
     rows.append(("GameDecon version", summary.gamedecon))
@@ -486,6 +490,11 @@ def write_workbook(analysis: Analysis, out_dir: str, with_icons: bool, has_timer
         write_table(sheet, table, links=file_links, out_dir=out_dir)
         sheet.freeze_panes = "A2"
     build_screens(sheets[7], analysis)
+    if analysis.summary.cycles is not None:
+        sheet = book.create_sheet(CYCLES_SHEET, SHEET_NAMES.index("Economy") + 1)
+        write_table(sheet, cycles_table(analysis.summary.cycles), links=file_links,
+                    out_dir=out_dir)
+        sheet.freeze_panes = "A2"
     path = os.path.join(out_dir, WORKBOOK_NAME)
     temporary = os.path.join(out_dir, "." + WORKBOOK_NAME + ".tmp")
     book.save(temporary)

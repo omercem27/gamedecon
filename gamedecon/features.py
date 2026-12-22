@@ -15,12 +15,14 @@ from collections import OrderedDict
 from typing import Dict, List, Optional, Sequence, Tuple
 
 from .classify import texts_in_box, usable_texts
-from .counters import VALUE_STATUSES, counter_changes, read_one
+from .counters import REJECTED_STATUSES, VALUE_STATUSES, counter_changes, read_one
 from .data import timecode
 from .model import (Attempt, BoardRequest, BoosterUse, CounterEvent, CounterReading,
                     CoverageItem, FeatureFacts, Frame, FrameRef, LevelRow, MetricColumn,
                     OverviewRow, Popup, ScreenRun, Timeline)
-from .rules import BOOSTER_COUNTER_PREFIX, BoosterRule, Rules
+from .rules import BOOSTER_COUNTER_PREFIX, BlockerRule, BoosterRule, Rules
+from .shown import quoted_screen_texts
+from .timeline import next_level_opened
 
 LAST_MOVES_ON_RESULT = 3         # the result screen may show at most this many moves fewer
 TIMER_START_WINDOW_MS = 2000     # timer_start: the highest reading in the first 2 s of play
@@ -104,13 +106,12 @@ def find_timer(attempt: Attempt, plays: Sequence[Frame], series: Sequence[Counte
 def find_counters(attempt: Attempt, window: Sequence[Frame],
                   readings: Dict[str, List[CounterReading]], rules: Rules,
                   plays: Sequence[Frame] = ()) -> None:
-    """Every counter but the timer at the start and at the end of the attempt.
-
-    Currencies: the first and last balance of the attempt's window. Moves and other counts:
-    the first value on a play frame, and the value on the result screen, where the last move
-    usually shows first; without a result reading, the last value on a play frame."""
+    """Every counter but the timer and the currencies (see `fill_balances`) at the start and at
+    the end of the attempt: the first value on a play frame, and the value on the result screen,
+    where the last move usually shows first; without a result reading, the last value on a play
+    frame."""
     for rule in rules.counters:
-        if rule.kind == "timer" or rule.name not in readings:
+        if rule.kind in ("timer", "currency") or rule.name not in readings:
             continue
         by_frame = _reading_by_frame(readings[rule.name])
 
@@ -119,29 +120,53 @@ def find_counters(attempt: Attempt, window: Sequence[Frame],
                     if _key(frame) in by_frame and by_frame[_key(frame)].value is not None
                     and by_frame[_key(frame)].status in VALUE_STATUSES]
 
-        if rule.kind == "currency":
-            values = usable(window)
-        else:
-            values = usable(plays)
-            if values and rule.kind == "moves" and attempt.result_frame is not None:
-                # The last move often shows only on the result screen, where the counter may
-                # be declared or learned as not shown. Read it there directly, and take it only
-                # if it is the last value or a few moves below it (other numbers share the box
-                # on result screens).
-                last = values[-1].value
-                for frame in window:
-                    if frame.session_ms < attempt.result_frame.session_ms:
-                        continue
-                    direct = read_one(frame, rule, rules.min_conf)
-                    if direct.value is not None and direct.status in VALUE_STATUSES:
-                        if 0 <= last - direct.value <= LAST_MOVES_ON_RESULT:
-                            values.append(direct)
-                        break
-        if values:
-            attempt.counters_start[rule.name] = values[0].value
-            attempt.counters_end[rule.name] = values[-1].value
-            attempt.evidence["counter_start:" + rule.name] = values[0].frame
-            attempt.evidence["counter_end:" + rule.name] = values[-1].frame
+        values = usable(plays)
+        if values and rule.kind == "moves" and attempt.result_frame is not None:
+            # The last move often shows only on the result screen, where the counter may be
+            # declared or learned as not shown. Read it there directly, and take it only if it
+            # is the last value or a few moves below it (other numbers share the box on result
+            # screens).
+            last = values[-1].value
+            for frame in window:
+                if frame.session_ms < attempt.result_frame.session_ms:
+                    continue
+                direct = read_one(frame, rule, rules.min_conf)
+                if direct.value is not None and direct.status in VALUE_STATUSES:
+                    if 0 <= last - direct.value <= LAST_MOVES_ON_RESULT:
+                        values.append(direct)
+                    break
+        _set_start_and_end(attempt, rule.name, values)
+
+
+def _set_start_and_end(attempt: Attempt, name: str, values: Sequence[CounterReading]) -> None:
+    if values:
+        attempt.counters_start[name] = values[0].raw_value
+        attempt.counters_end[name] = values[-1].raw_value
+        attempt.evidence["counter_start:" + name] = values[0].frame
+        attempt.evidence["counter_end:" + name] = values[-1].frame
+
+
+def fill_balances(attempts: Sequence[Attempt], readings: Dict[str, List[CounterReading]],
+                  rules: Rules) -> None:
+    """The first and last balance of every attempt's window, once the currencies are cleaned
+    (`counter_changes`). Where a reading was rejected (an old or late balance, a misread), the
+    balance is the one read before it."""
+    for rule in rules.counters:
+        if rule.kind != "currency":
+            continue
+        known: Optional[CounterReading] = None
+        balances = []                  # (session time, the reading that holds the balance then)
+        for reading in readings.get(rule.name, []):
+            if reading.status in VALUE_STATUSES or reading.status == "animating":
+                known = reading
+            elif reading.status not in REJECTED_STATUSES:
+                continue
+            if known is not None:
+                balances.append((reading.frame.session_ms, known))
+        for attempt in attempts:
+            start, end = _window(attempt)
+            _set_start_and_end(attempt, rule.name,
+                               [known for moment, known in balances if start <= moment <= end])
 
 
 # --- Boosters -----------------------------------------------------------------------------
@@ -216,14 +241,19 @@ def unreadable_boosters(plays: Sequence[Frame], readings: Dict[str, List[Counter
 
 # --- Popups -------------------------------------------------------------------------------
 
+def _popup_texts(frame: Frame, rules: Rules) -> List[str]:
+    """The texts of one line inside the tutorial box, from top to bottom."""
+    inside = texts_in_box(usable_texts(frame, rules), rules.tutorial.box)
+    inside.sort(key=lambda text: (round(text.y, 2), text.x))
+    return [text.s.strip() for text in inside]
+
+
 def popup_text(frames: Sequence[Frame], rules: Rules) -> Tuple[str, Frame]:
     """The text of one popup: the line of the run with the most text inside the tutorial box,
     its texts from top to bottom joined by spaces."""
     best_text, best_frame = "", frames[0]
     for frame in frames:
-        inside = texts_in_box(usable_texts(frame, rules), rules.tutorial.box)
-        inside.sort(key=lambda text: (round(text.y, 2), text.x))
-        joined = " ".join(text.s.strip() for text in inside)
+        joined = " ".join(_popup_texts(frame, rules))
         if len(joined) > len(best_text):
             best_text, best_frame = joined, frame
     return best_text, best_frame
@@ -264,7 +294,9 @@ def find_popups(frames: Sequence[Frame], runs: Sequence[ScreenRun], attempts: Se
             items.append(CoverageItem(
                 kind="popup_unassigned", severity="info",
                 detail="A tutorial popup at %s names no single blocker or booster of the rules: "
-                       "\"%s\"." % (timecode(run.start.ms), text), frame=frame.ref()))
+                       "%s." % (timecode(run.start.ms),
+                                 quoted_screen_texts(_popup_texts(frame, rules))),
+                frame=frame.ref()))
         popups.append(Popup(kind=kind, name=name, text=text, frame=frame.ref(), level=level))
     return popups, items
 
@@ -300,31 +332,59 @@ def fill_attempts(timeline: Timeline, frames: Sequence[Frame],
         attempt.boosters_unreadable = unreadable_boosters(plays, readings, rules)
         attempt.boosters_known = not attempt.boosters_unreadable
     popups, items = find_popups(frames, timeline.runs, timeline.attempts, rules)
-    first_level, icon_frames = _booster_sightings(timeline.attempts, frames, readings, popups,
-                                                  rules)
+    first_level, icon_frames, unread = _booster_sightings(timeline.attempts, frames, readings,
+                                                          popups, rules)
+    items += [_first_level_doubt(name, first_level[name], frame)
+              for name, frame in unread.items()]
     return FeatureFacts(popups=popups, booster_uses=uses, items=items,
-                        booster_first_level=first_level, booster_icon_frames=icon_frames)
+                        booster_first_level=first_level, booster_icon_frames=icon_frames,
+                        booster_unread_before=unread)
 
 
 def _booster_sightings(attempts: Sequence[Attempt], frames: Sequence[Frame],
                        readings: Dict[str, List[CounterReading]], popups: Sequence[Popup],
-                       rules: Rules) -> Tuple[Dict[str, Optional[int]], Dict[str, FrameRef]]:
+                       rules: Rules) -> Tuple[Dict[str, Optional[int]], Dict[str, FrameRef],
+                                              Dict[str, FrameRef]]:
     """First level where each booster's count is readable or its popup appears, and the first
-    frame its icon can be cut from."""
+    frame its icon can be cut from.
+
+    Third: the boosters whose first level is only the latest it can be, each with the first
+    play frame of an earlier level on which its count was expected but not read. The booster
+    may have been there unread, or not yet available; the text alone cannot tell. A popup in
+    the first level settles it."""
     first_level: Dict[str, Optional[int]] = {booster.name: None for booster in rules.boosters}
     icon_frames: Dict[str, FrameRef] = {}
+    unread: Dict[str, List[Tuple[Optional[int], FrameRef]]] = {}
+    unread_before: Dict[str, FrameRef] = {}
     for attempt in attempts:
         by_level_seen = [popup.name for popup in popups
                          if popup.kind == "booster" and popup.level == attempt.level]
+        plays = play_frames(frames, attempt, rules)
         for booster in rules.boosters:
             by_frame = _reading_by_frame(readings.get(booster.counter_name(), []))
-            seen = [by_frame[_key(frame)].frame for frame in play_frames(frames, attempt, rules)
-                    if _key(frame) in by_frame and by_frame[_key(frame)].status in VALUE_STATUSES]
+            shown = [by_frame[_key(frame)] for frame in plays if _key(frame) in by_frame
+                     and by_frame[_key(frame)].status != "hidden"]
+            seen = [reading.frame for reading in shown if reading.status in VALUE_STATUSES]
             if (seen or booster.name in by_level_seen) and first_level[booster.name] is None:
                 first_level[booster.name] = attempt.level
+                earlier = [frame for level, frame in unread.get(booster.name, [])
+                           if level != attempt.level]
+                if earlier and attempt.level is not None and booster.name not in by_level_seen:
+                    unread_before[booster.name] = earlier[0]
+            if shown:
+                unread.setdefault(booster.name, []).append((attempt.level, shown[0].frame))
             if seen and booster.name not in icon_frames:
                 icon_frames[booster.name] = seen[0]
-    return first_level, icon_frames
+    return first_level, icon_frames, unread_before
+
+
+def _first_level_doubt(name: str, level: Optional[int], frame: FrameRef) -> CoverageItem:
+    return CoverageItem(
+        kind="counter_unreadable", severity="info", frame=frame,
+        detail="The first level of the booster \"%s\" is given as \"%s or earlier\": its count "
+               "was first read in that level, but the play before it, from %s on, gave no answer. "
+               "The booster may have been on screen unread, or not available yet; check the video."
+               % (name, level, timecode(frame.ms)))
 
 
 def add_price_uses(attempts: Sequence[Attempt], events: Sequence[CounterEvent],
@@ -434,19 +494,32 @@ def _booster_column(booster: BoosterRule, attempts: Sequence[Attempt]) -> Option
     return None
 
 
-def _blocker_column(name: str, attempts: Sequence[Attempt]) -> Optional[bool]:
+def _blocker_column(blocker: BlockerRule, attempts: Sequence[Attempt],
+                    popups: Sequence[Popup]) -> Optional[bool]:
+    """Was the blocker in this level? Seen on a board or introduced by its popup: yes. No only
+    when every board was read and the blocker has an icon to look for."""
+    name, level = blocker.name, attempts[0].level
     if any(attempt.blockers and name in attempt.blockers for attempt in attempts):
         return True
+    if level is not None and any(popup.kind == "blocker" and popup.name == name
+                                 and popup.level == level for popup in popups):
+        return True
+    if not blocker.icon:
+        return None
     return False if all(attempt.blockers is not None for attempt in attempts) else None
 
 
 def _notes(attempts: Sequence[Attempt], final: Attempt, boosters: Dict[str, Optional[bool]],
-           blockers: Dict[str, Optional[bool]]) -> str:
-    """Pre-filled Notes: the attempts in order, then every doubt in one plain sentence."""
+           blockers: Dict[str, Optional[bool]], opened_next: bool = False) -> str:
+    """Pre-filled Notes: the attempts in order, then every doubt in one plain sentence.
+    `opened_next`: an attempt without a result was followed straight by the next level."""
     results = ", ".join("%s at %s %s" % (attempt.result, attempt.start.video,
                                          timecode(attempt.start.ms)) for attempt in attempts)
     sentences = ["Attempts: %s." % results]
-    if final.result != "win":
+    if final.result != "win" and opened_next:
+        sentences.append("No result screen was seen, but the next level opened: the level may "
+                         "have been completed.")
+    elif final.result != "win":
         sentences.append("Not completed in this recording.")
     unknown_boosters = [name for name, value in boosters.items() if value is None]
     if unknown_boosters:
@@ -454,8 +527,10 @@ def _notes(attempts: Sequence[Attempt], final: Attempt, boosters: Dict[str, Opti
                          % ", ".join(unknown_boosters))
     unknown_blockers = [name for name, value in blockers.items() if value is None]
     if unknown_blockers:
-        sentences.append("Blockers not checked (%s): the board could not be read."
-                         % ", ".join(unknown_blockers))
+        unread = any(attempt.blockers is None for attempt in attempts)
+        sentences.append("Blockers not checked (%s): %s."
+                         % (", ".join(unknown_blockers), "the board could not be read" if unread
+                            else "the rules give no icon to look for"))
     for attempt in attempts:
         for problem in attempt.problems:
             sentence = "Try %d: %s." % (attempt.try_number, problem)
@@ -470,19 +545,21 @@ def build_rows(timeline: Timeline, facts: FeatureFacts, rules: Rules
                ) -> Tuple[List[LevelRow], List[OverviewRow], List[OverviewRow], List[MetricColumn]]:
     """The level rows and the two overview tables of the workbook."""
     levels = []
+    opened = {attempt.index for attempt in next_level_opened(timeline.attempts)}
     for attempts in _group_by_level(timeline.attempts):
         wins = [attempt for attempt in attempts if attempt.result == "win"]
         final = wins[-1] if wins else attempts[-1]
         boosters = {booster.name: _booster_column(booster, attempts)
                     for booster in rules.boosters}
-        blockers = {blocker.name: _blocker_column(blocker.name, attempts)
+        blockers = {blocker.name: _blocker_column(blocker, attempts, facts.popups)
                     for blocker in rules.blockers}
         metrics = {column.header: metric_value(column.source, final, attempts)
                    for column in rules.level_metrics}
         levels.append(LevelRow(level=final.level, attempts=len(attempts), final_attempt=final,
                                difficulty=final.difficulty or rules.difficulty.default,
                                metrics=metrics, boosters=boosters, blockers=blockers,
-                               notes=_notes(attempts, final, boosters, blockers),
+                               notes=_notes(attempts, final, boosters, blockers,
+                                            any(a.index in opened for a in attempts)),
                                clip=final.clip))
     return (levels, blocker_overview(timeline.attempts, facts, rules),
             booster_overview(facts, rules), list(rules.level_metrics))
@@ -507,13 +584,21 @@ def blocker_overview(attempts: Sequence[Attempt], facts: FeatureFacts, rules: Ru
     for blocker in rules.blockers:
         first = next((attempt for attempt in attempts
                       if attempt.blockers and blocker.name in attempt.blockers), None)
+        level = first.level if first else None
+        evidence = first.evidence.get("blocker:" + blocker.name) if first else None
+        # The popup that introduces the blocker counts too: a board is not always readable.
+        shown = next((popup for popup in facts.popups if popup.kind == "blocker"
+                      and popup.name == blocker.name and popup.level is not None), None)
+        if shown is not None and (first is None or level is None or (
+                shown.level != level and shown.frame.session_ms < first.start.session_ms)):
+            level, evidence = shown.level, shown.frame
         description, source = _description(blocker.description,
                                            _popup_for(facts.popups, "blocker", blocker.name))
         rows.append(OverviewRow(
             name=blocker.name, icon="icons/blocker_%s.png" % _file_safe(blocker.name)
-            if blocker.icon_path else "", first_level=first.level if first else None,
+            if blocker.icon_path else "", first_level=level,
             kind=blocker.placement, description=description, description_source=source,
-            first_frame=first.evidence.get("blocker:" + blocker.name) if first else None))
+            first_frame=evidence))
     return rows
 
 
@@ -528,7 +613,8 @@ def booster_overview(facts: FeatureFacts, rules: Rules) -> List[OverviewRow]:
             name=booster.name, icon="icons/booster_%s.png" % _file_safe(booster.name)
             if frame is not None and booster.icon_box is not None else "",
             first_level=facts.booster_first_level.get(booster.name), kind=booster.type,
-            description=description, description_source=source, first_frame=frame))
+            description=description, description_source=source, first_frame=frame,
+            or_earlier=booster.name in facts.booster_unread_before))
     return rows
 
 

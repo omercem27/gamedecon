@@ -1,8 +1,10 @@
 """Board layout: grid, colours, blockers, progress (brief item 4). Needs numpy and Pillow."""
+import inspect
 import os
 import shutil
 import tempfile
 import unittest
+from unittest import mock
 
 try:
     import numpy  # noqa: F401
@@ -13,8 +15,10 @@ except ImportError:
 
 from gamedecon.model import FrameRef
 from gamedecon.rules import BoardRule
+from helpers import make_rules
 
 if HAVE_IMAGING:
+    from PIL import ImageDraw
     import board_factory as factory
     from gamedecon.layout import analyse_board, cleared_cells, same_layout, write_schematic
 
@@ -91,6 +95,233 @@ class LayoutTest(unittest.TestCase):
                 self.assertNotEqual(layout.confidence, "high",
                                     "board %d was read wrongly without a flag" % number)
         self.assertGreaterEqual(exact / float(RANDOM_BOARDS), ACCURACY_FLOOR)
+
+
+R, Y, G, B = "red", "yellow", "green", "blue"
+# 5 columns x 7 rows of blocks that touch each other, as sliding-block games draw them.
+FRAMED_CELLS = [[R, Y, R, G, G], [Y, R, G, R, Y], [G, G, Y, Y, R], [B, Y, B, R, G],
+                [R, B, R, B, Y], [Y, R, G, Y, B], [B, G, Y, R, R]]
+
+
+@unittest.skipUnless(HAVE_IMAGING, "numpy and Pillow are not installed")
+class FramedBoardTest(unittest.TestCase):
+    """Boards inside a thick frame, with coloured gates in the frame."""
+
+    def setUp(self):
+        self.folder = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.folder, True)
+
+    def analyse(self, image, rule=None, start=None, icons=None):
+        path = os.path.join(self.folder, "board.png")
+        image.save(path)
+        return analyse_board(path, rule or BoardRule(box=(0, 0, 1, 1)), icons or {},
+                             FrameRef("v1", 0, 0, "v1_00000000.jpg"), start=start)
+
+    def framed_rule(self, **changes):
+        """One rules file for every board size, as a rules author writes it."""
+        board = {"box": [0.0, 0.0, 1.0, 1.0], "frame_color": "#6e5aaa", "frame_cells": 0.6,
+                 "empty_color": "#222646"}
+        board.update(changes)
+        return make_rules(board=board).board
+
+    def test_a_frame_as_thick_as_a_cell_is_not_read_as_cells(self):
+        gates = ((-1, 1, R), (-1, 2, R), (3, 5, Y))
+        image = factory.framed_image(FRAMED_CELLS, 40, 40, (320, 400), gates, edge=2)
+        layout = self.analyse(image)
+        if (layout.cols, layout.rows) != (5, 7):
+            self.assertEqual(layout.confidence, "low", "%dx%d" % (layout.cols, layout.rows))
+            self.assertIn("may be a frame", " ".join(layout.problems))
+
+    def test_a_board_whose_outer_row_is_one_colour_keeps_it(self):
+        cells = factory.random_cells(6, 6, seed=5, empty=0)
+        cells[0] = ["purple"] * 6
+        for row in cells:
+            row[0] = "purple"
+        layout = self.analyse(factory.board_image(cells))
+        self.assertEqual((layout.cells, layout.confidence, layout.problems), (cells, "high", []))
+
+    def test_a_ring_of_cells_is_no_frame_when_the_rules_settle_it(self):
+        cells = factory.random_cells(7, 7, seed=5, colours=4, empty=0)
+        for row in cells:
+            row[0] = row[-1] = "purple"
+        cells[0] = cells[-1] = ["purple"] * 7
+        picture = factory.board_image(cells)
+        colours = {name: "#%02x%02x%02x" % rgb for name, rgb in factory.COLOURS.items()}
+        for options in ({"rows": 7, "cols": 7}, {"colors": colours}):
+            layout = self.analyse(picture, BoardRule(box=(0, 0, 1, 1), **options))
+            self.assertEqual((layout.cells, layout.confidence, layout.problems),
+                             (cells, "high", []))
+        others = {name: value for name, value in colours.items() if name != "purple"}
+        for options in ({}, {"rows": 7}, {"colors": others}):
+            self.assertEqual(self.analyse(picture, BoardRule(box=(0, 0, 1, 1), **options)).confidence,
+                             "low")
+        said = " ".join(self.analyse(picture).problems)
+        self.assertIn("may be a frame", said)
+        self.assertIn("give the board's rows and cols, or its colors", said)
+
+    def test_the_author_is_not_told_to_enlarge_the_box_for_a_frame(self):
+        # The box fits the widest board; on this narrower one the frame shows at both sides.
+        cells = factory.random_cells(6, 5, seed=5, empty=0)
+        image = factory.board_image(cells)
+        image.paste(factory.FRAME, (0, 0, 20, image.height))
+        image.paste(factory.FRAME, (image.width - 20, 0, image.width, image.height))
+        layout = self.analyse(image)
+        said = " ".join(layout.problems)
+        self.assertEqual(layout.confidence, "low")
+        self.assertIn("runs on in one colour", said)
+        self.assertNotIn("make the board box in the rules larger", said)
+
+    def test_a_cut_off_row_of_cells_still_asks_for_a_larger_box(self):
+        cells = factory.random_cells(6, 5, seed=5, empty=0)
+        cells[0] = ["red"] * 5
+        image = factory.board_image(cells)
+        cut = factory.MARGIN + factory.PITCH - 20
+        layout = self.analyse(image.crop((0, cut, image.width, image.height)))
+        said = " ".join(layout.problems)
+        self.assertIn("make the board box in the rules larger", said)
+        self.assertNotIn("runs on in one colour", said)
+
+    def test_one_rules_file_reads_framed_boards_of_two_sizes(self):
+        # The cells are smaller on the larger board, as when a game fits it to the screen.
+        rule = self.framed_rule()
+        small = [row[:4] for row in FRAMED_CELLS[:6]]
+        small[2][1] = small[2][2] = small[5][0] = "empty"
+        large = [row + [row[0]] for row in FRAMED_CELLS] + [[G, Y, B, G, Y, B]]
+        for cells, pitch in ((small, 50), (large, 42)):
+            gates = ((-1, 0, B), (2, len(cells[0]), R), (len(cells), 1, G))
+            layout = self.analyse(factory.framed_image(cells, pitch, int(0.6 * pitch), (360, 460),
+                                                       gates), rule)
+            self.assertEqual((layout.cells, layout.confidence), (cells, "high"), layout.problems)
+
+    def test_blocks_of_two_by_two_cells_do_not_hide_the_cell_size(self):
+        cells = [[label for label in row for _ in (0, 1)]
+                 for row in ([R, Y, B], [G, R, Y], [B, G, R], [Y, B, G]) for _ in (0, 1)]
+        layout = self.analyse(factory.framed_image(cells, 42, 25, (360, 460)), self.framed_rule())
+        self.assertEqual((layout.cells, layout.confidence), (cells, "high"), layout.problems)
+        self.assertEqual(layout.object_count, 12)
+
+    def test_the_open_corner_of_an_l_shaped_board_is_not_empty_cells(self):
+        cells = [list(row) for row in FRAMED_CELLS]
+        for row in cells[3:]:
+            row[0] = row[1] = row[2] = ""
+        cells[1][1] = "empty"
+        layout = self.analyse(factory.framed_image(cells, 44, 26, (360, 460)), self.framed_rule())
+        self.assertEqual(layout.confidence, "high", layout.problems)
+        self.assertEqual([[("" if label == "(outside)" else label) for label in row]
+                          for row in layout.cells], cells)
+        self.assertEqual((layout.cols, layout.rows, layout.empty_cells), (5, 7, 1))
+        write_schematic(layout, os.path.join(self.folder, "schematic.png"), {})
+
+    def test_the_hole_of_a_ring_shaped_board_is_not_taken_for_empty_cells(self):
+        cells = [[FRAMED_CELLS[row % 7][col % 5] for col in range(5)] for row in range(5)]
+        for row in (1, 2, 3):
+            cells[row][1:4] = ["", "", ""]
+        layout = self.analyse(factory.framed_image(cells, 44, 26, (360, 460)), self.framed_rule())
+        self.assertEqual(layout.confidence, "low")
+        self.assertIn("holds no block", " ".join(layout.problems))
+
+    def test_blocks_of_the_frames_colour_make_the_board_uncertain(self):
+        with mock.patch.dict(factory.COLOURS, violet=(112, 92, 168)):
+            for spots in (((3, 2), (3, 3)), ((0, 2),), ((0, 0),)):
+                cells = [list(row) for row in FRAMED_CELLS]
+                for row, col in spots:
+                    cells[row][col] = "violet"
+                layout = self.analyse(factory.framed_image(cells, 44, 26, (360, 460)),
+                                      self.framed_rule())
+                self.assertEqual(layout.confidence, "low")
+                self.assertIn("%d cell(s) inside the board have the frame's colour" % len(spots),
+                              " ".join(layout.problems))
+
+    def test_a_row_behind_gates_that_hide_the_frame_is_not_lost_silently(self):
+        # Gates along the whole top, and round corners: the frame seems to begin a row lower.
+        cells = factory.random_cells(8, 6, seed=3, empty=0)
+        gates = tuple((-1, col, "red" if col < 3 else "blue") for col in range(6))
+        image = factory.framed_image(cells, 32, 32, (320, 384), gates, radius=96)
+        draw = ImageDraw.Draw(image)             # the light and the dark rim of the frame
+        draw.rounded_rectangle([32, 32, 287, 351], 96, outline=(170, 150, 230), width=5)
+        draw.rectangle([59, 59, 260, 324], outline=(70, 55, 120), width=5)
+        layout = self.analyse(image, self.framed_rule(frame_cells=0.75))
+        self.assertEqual(layout.confidence, "low")
+        self.assertIn("outside the top edge", " ".join(layout.problems))
+
+    def test_a_framed_board_that_cannot_be_read_is_not_guessed(self):
+        rule = self.framed_rule()
+        image = factory.framed_image(FRAMED_CELLS, 44, 26, (360, 460))
+        cut = self.analyse(image.crop((0, 0, 270, 460)), rule)       # slides in from the side
+        self.assertEqual(cut.confidence, "low")
+        self.assertIn("reaches the edge", " ".join(cut.problems))
+        none = self.analyse(factory.board_image(FRAMED_CELLS), rule)
+        self.assertEqual((none.rows, none.confidence), (0, "low"))
+        plain = self.analyse(factory.framed_image([[R] * 5] * 5, 44, 26, (360, 460)), rule)
+        self.assertEqual(plain.confidence, "low")                    # nothing shows the cells
+
+    def test_the_end_of_a_framed_attempt_is_read_on_the_start_grid(self):
+        rule = self.framed_rule()
+        start = self.analyse(factory.framed_image(FRAMED_CELLS, 44, 26, (360, 460)), rule)
+        left = [["empty"] * 5 for _ in range(6)] + [FRAMED_CELLS[6]]
+        end = self.analyse(factory.framed_image(left, 44, 26, (360, 460)), rule, start=start)
+        self.assertEqual((end.cells, cleared_cells(start, end)), (left, 30))
+        # Another screen already covers the board: nothing is counted.
+        gone = self.analyse(factory.board_image(FRAMED_CELLS).resize((360, 460)), rule, start=start)
+        self.assertIsNone(cleared_cells(start, gone))
+
+
+class SettledLayoutTest(unittest.TestCase):
+    """Which of the first frames of an attempt gives the start board."""
+
+    def settle(self, boards, confidence="low", still=False):
+        from gamedecon.layout import same_layout as same
+        from gamedecon.model import BoardLayout
+        from gamedecon.pipeline import _Analyzer
+        layouts = []
+        for number, cells in enumerate(boards):
+            layout = BoardLayout(frame=FrameRef("v1", number, number, "v1_%08d.jpg" % number),
+                                 rows=1, cols=len(cells), cells=[cells], color_counts={},
+                                 blocker_counts={}, object_count=0, empty_cells=0)
+            if confidence == "low":
+                layout.flag("the gaps are faint", "low")
+            layouts.append(layout)
+        if "still" not in inspect.signature(_Analyzer.settled_layout).parameters:
+            return layouts, _Analyzer.settled_layout(layouts, same)
+        return layouts, _Analyzer.settled_layout(layouts, same, lambda first, second: still)
+
+    def test_a_still_board_read_with_low_confidence_is_not_called_moving(self):
+        layouts, chosen = self.settle([["red", "blue"]] * 6)
+        self.assertIs(chosen, layouts[-1])
+        self.assertEqual(chosen.problems, ["the gaps are faint"])
+
+    def test_a_board_that_changes_on_every_frame_is_called_moving(self):
+        boards = [["red", "blue"], ["blue", "red"]] * 3
+        for confidence in ("low", "high"):
+            layouts, chosen = self.settle(boards, confidence)
+            self.assertIs(chosen, layouts[-1])
+            self.assertIn("did not hold still", chosen.problems[-1])
+
+    def test_a_still_board_read_in_two_ways_is_not_called_moving(self):
+        boards = [["red", "blue"], ["red", "red"]] * 3
+        layouts, chosen = self.settle(boards, "high", still=True)
+        self.assertIs(chosen, layouts[-1])
+        self.assertIn("read in two ways", chosen.problems[-1])
+        self.assertNotEqual(chosen.confidence, "high")
+
+    @unittest.skipUnless(HAVE_IMAGING, "numpy and Pillow are not installed")
+    def test_still_pictures_differ_only_by_codec_noise(self):
+        from gamedecon.layout import same_picture
+        folder = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, folder, True)
+        cells = factory.random_cells(9, 8, seed=2)
+        moved = [list(row) for row in cells]
+        moved[4][4] = "red" if cells[4][4] != "red" else "blue"
+        paths = [os.path.join(folder, "%d.png" % number) for number in range(3)]
+        for path, board, quality in zip(paths, (cells, cells, moved), (92, 90, 92)):
+            factory.board_image(board, jpeg_quality=quality, blur=1.0).save(path)
+        self.assertTrue(same_picture(paths[0], paths[1]))
+        self.assertFalse(same_picture(paths[0], paths[2]))
+
+    def test_the_first_of_two_equal_sure_boards_is_still_taken(self):
+        layouts, chosen = self.settle([["red", "red"], ["red", "blue"], ["red", "blue"]], "high")
+        self.assertIs(chosen, layouts[1])
+        self.assertEqual(chosen.problems, [])
 
 
 if __name__ == "__main__":

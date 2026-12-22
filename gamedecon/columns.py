@@ -12,8 +12,9 @@ does not apply (no timer in this game, no sound) is left empty.
 from typing import Dict, List, Optional, Sequence, Tuple
 
 from .data import timecode
-from .model import (Analysis, Attempt, BoardLayout, CounterEvent, CoverageItem, FrameRef,
+from .model import (Analysis, Attempt, BoardLayout, CounterEvent, CoverageItem, Cycle, FrameRef,
                     LevelRow, MetricColumn)
+from .shown import counter_text
 
 Table = Tuple[List[str], List[List[object]]]
 UNKNOWN = "unknown"
@@ -148,6 +149,8 @@ def attempts_table(analysis: Analysis, has_timer: bool, has_board: bool) -> Tabl
 # --- counters, economy --------------------------------------------------------------------
 
 def counters_table(analysis: Analysis) -> Table:
+    """Every reading of every counter. `raw_text` leaves out words that are no part of a number
+    (a notification over the counter); frames.csv has the whole text."""
     headers = ["counter", "video", "ms", "time", "session_time", "frame", "raw_text",
                "raw_value", "value", "status"]
     rows = []
@@ -157,7 +160,8 @@ def counters_table(analysis: Analysis) -> Table:
                 continue
             frame = reading.frame
             rows.append([name, frame.video, frame.ms, timecode(frame.ms),
-                         timecode(frame.session_ms), frame.file, reading.raw_text,
+                         timecode(frame.session_ms), frame.file,
+                         counter_text(reading.raw_text, reading.raw_value),
                          _number(reading.raw_value), _number(reading.value), reading.status])
     return headers, rows
 
@@ -178,7 +182,26 @@ def economy_row(event: CounterEvent) -> List[object]:
 
 
 def economy_table(analysis: Analysis) -> Table:
-    return list(ECONOMY_HEADERS), [economy_row(event) for event in analysis.events]
+    rows = [economy_row(event) for event in analysis.events]
+    if all(totals.earned_by_source is None for totals in analysis.summary.economy):
+        return list(ECONOMY_HEADERS), rows
+    # Only when the rules have "reward" popups: what the popup named as the source.
+    return ECONOMY_HEADERS + ["source"], [row + [event.source]
+                                          for row, event in zip(rows, analysis.events)]
+
+
+def cycles_table(cycles: Sequence[Cycle]) -> Table:
+    """One row per stretch between two resets of a currency (cycles.py)."""
+    earned = sorted({name for cycle in cycles for name in cycle.earned})
+    headers = ["currency", "cycle", "video", "start", "end_video", "end", "recorded_seconds",
+               "play_seconds", "ad_seconds", "ads_watched", "start_balance", "end_balance"] + \
+        ["earned: " + name for name in earned] + ["ended_by", "cut_by_recording", "start_frame"]
+    rows = [[cycle.counter, cycle.number, _video(cycle.start), _time(cycle.start),
+             _video(cycle.end), _time(cycle.end), cycle.recorded_seconds, cycle.play_seconds,
+             cycle.ad_seconds, cycle.ads_watched, _number(cycle.start_balance),
+             _number(cycle.end_balance)] + [_number(cycle.earned.get(name)) for name in earned]
+            + [cycle.ended_by, cycle.cut_by_recording, cycle.start.file] for cycle in cycles]
+    return headers, rows
 
 
 # --- levels, coverage ---------------------------------------------------------------------

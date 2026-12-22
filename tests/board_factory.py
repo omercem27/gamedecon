@@ -65,6 +65,52 @@ def board_image(cells: List[List[str]], jpeg_quality: Optional[int] = None,
     return image
 
 
+FRAME = (110, 90, 170)
+PLATE = (34, 38, 70)          # an empty cell inside a frame
+
+
+def framed_image(cells: List[List[str]], pitch: int, frame_px: int, size: Tuple[int, int],
+                 gates: Tuple[Tuple[int, int, str], ...] = (), edge: int = 0,
+                 radius: int = 0) -> Image.Image:
+    """Blocks without gaps inside a one-colour frame, centred on a dark background; `edge`
+    pixels of each cell are the dark rim of a block with rounded sides, `radius` rounds the
+    outer corners of the whole frame.
+
+    "" is a cell that is not part of the board: the frame follows the shape. A gate
+    (row, column, colour) colours the frame beside a board cell; row -1 is the top frame.
+    """
+    rows, cols = len(cells), len(cells[0])
+    image = Image.new("RGB", size, BACKGROUND)
+    draw = ImageDraw.Draw(image)
+    x0, y0 = (size[0] - cols * pitch) // 2, (size[1] - rows * pitch) // 2
+    board = [(row, col) for row in range(rows) for col in range(cols) if cells[row][col]]
+    for row, col in board:
+        x, y = x0 + col * pitch, y0 + row * pitch
+        draw.rectangle([x - frame_px, y - frame_px, x + pitch + frame_px - 1,
+                        y + pitch + frame_px - 1], fill=FRAME)
+    for row, col, colour in gates:
+        x, y = x0 + col * pitch, y0 + row * pitch
+        left = x + pitch - frame_px if col < 0 else x
+        top = y + pitch - frame_px if row < 0 else y
+        right = x + frame_px if col >= cols else x + pitch
+        bottom = y + frame_px if row >= rows else y + pitch
+        draw.rectangle([left, top, right - 1, bottom - 1], fill=COLOURS[colour])
+    for row, col in board:
+        x, y = x0 + col * pitch, y0 + row * pitch
+        label = cells[row][col]
+        draw.rectangle([x, y, x + pitch - 1, y + pitch - 1], fill=PLATE)
+        if label != "empty":
+            draw.rectangle([x + edge, y + edge, x + pitch - edge - 1, y + pitch - edge - 1],
+                           fill=COLOURS[label])
+    if radius:
+        inside = Image.new("L", size, 0)
+        ImageDraw.Draw(inside).rounded_rectangle(
+            [x0 - frame_px, y0 - frame_px, x0 + cols * pitch + frame_px - 1,
+             y0 + rows * pitch + frame_px - 1], radius, fill=255)
+        image = Image.composite(image, Image.new("RGB", size, BACKGROUND), inside)
+    return image
+
+
 def icon(label: str) -> Image.Image:
     """One cell holding the blocker, from gap centre to gap centre."""
     image = Image.new("RGB", (PITCH, PITCH), BACKGROUND)
