@@ -4,11 +4,12 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 from . import __version__
 from .model import (Coverage, CurrencyTotals, Cycle, ScanData, ScreenRun, Summary, TimeSplit,
-                    Timeline)
+                    Timeline, level_text)
 
 # Which screen roles count as which part of the session's time.
 TIME_SPLIT_ROLES = {"play": "play", "menu": "menus", "shop": "shop", "ad": "ads",
-                    "win": "results", "fail": "results", "overlay": "overlays",
+                    "win": "results", "fail": "results", "result": "results",
+                    "overlay": "overlays",
                     "continue": "overlays", "other": "other"}
 
 
@@ -88,7 +89,7 @@ def level_summary(timeline: Timeline) -> Dict[str, Dict[str, float]]:
     """Per level: attempts, wins, fails, play seconds and the average attempt (0.1.0 shape)."""
     levels: "OrderedDict[str, Dict[str, float]]" = OrderedDict()
     for attempt in timeline.attempts:
-        key = str(attempt.level) if attempt.level is not None else "unknown"
+        key = level_text(attempt.level, attempt.game) if attempt.level is not None else "unknown"
         entry = levels.setdefault(key, {"attempts": 0, "wins": 0, "fails": 0, "play_s": 0.0})
         entry["attempts"] += 1
         entry["wins"] += attempt.result == "win"

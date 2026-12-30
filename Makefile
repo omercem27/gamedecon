@@ -3,7 +3,7 @@
 #   make          build the Swift tools into bin/
 #   make demo     generate the demo recording and analyse it into demo/out
 #   make test     unit tests (no video needed)
-#   make check    everything: demo, classic regression, speed-up proofs, end-to-end tests
+#   make check    everything: demo, classic regression, speed-up proofs, end-to-end tests of both ways
 #   make bench    speed of each way of reading text, on a full-width demo
 #   make clean    remove bin/ and demo/
 
@@ -38,6 +38,7 @@ test: bin/selftest
 	python3 -m unittest discover -s tests -v
 
 check: demo test
+	python3 tools/check_answers.py
 	bin/make_demo_video demo --script classic
 	python3 -m gamedecon run demo/demo_classic.mp4 --rules tests/fixtures/classic/rules.json --out demo/out_classic
 	python3 tools/check_demo.py

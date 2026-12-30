@@ -444,15 +444,16 @@ def metric_value(source: str, final: Attempt, attempts: Sequence[Attempt]) -> ob
         if source.startswith("counter_end"):
             return end
         return None if start is None or end is None else end - start
-    if layout is None or not layout.rows or layout.confidence == "low":
+    if layout is None or layout.rows == 0 or layout.confidence == "low":
         # A board read without confidence gives no numbers: an empty cell says "not known",
         # a number would look like a fact (B04: "1x1, 1 colour" for an 8x11 board).
         return None
     board = {
-        "board_size": "%dx%d" % (layout.cols, layout.rows), "rows": layout.rows,
-        "cols": layout.cols, "color_count": len(layout.color_counts),
+        "board_size": layout.size(), "rows": layout.rows,
+        "cols": layout.cols, "color_count": layout.color_count(),
         "object_count": layout.object_count, "empty_cells": layout.empty_cells,
         "blocker_count": sum(layout.blocker_counts.values()),
+        "missing_cells": layout.missing_cells,
     }
     if source in board:
         return board[source]
@@ -470,11 +471,12 @@ def _whole(value: object) -> object:
     return value
 
 
-def _group_by_level(attempts: Sequence[Attempt]) -> List[List[Attempt]]:
+def group_by_level(attempts: Sequence[Attempt]) -> List[List[Attempt]]:
     """Attempts grouped by level in order of first appearance; unknown levels each alone."""
     groups: "OrderedDict[object, List[Attempt]]" = OrderedDict()
     for attempt in attempts:
-        key = attempt.level if attempt.level is not None else ("none", attempt.index)
+        key = (attempt.game, attempt.level) if attempt.level is not None \
+            else ("none", attempt.index)
         groups.setdefault(key, []).append(attempt)
     return list(groups.values())
 
@@ -509,18 +511,16 @@ def _blocker_column(blocker: BlockerRule, attempts: Sequence[Attempt],
     return False if all(attempt.blockers is not None for attempt in attempts) else None
 
 
-def _notes(attempts: Sequence[Attempt], final: Attempt, boosters: Dict[str, Optional[bool]],
-           blockers: Dict[str, Optional[bool]], opened_next: bool = False) -> str:
-    """Pre-filled Notes: the attempts in order, then every doubt in one plain sentence.
-    `opened_next`: an attempt without a result was followed straight by the next level."""
-    results = ", ".join("%s at %s %s" % (attempt.result, attempt.start.video,
-                                         timecode(attempt.start.ms)) for attempt in attempts)
-    sentences = ["Attempts: %s." % results]
-    if final.result != "win" and opened_next:
-        sentences.append("No result screen was seen, but the next level opened: the level may "
-                         "have been completed.")
-    elif final.result != "win":
-        sentences.append("Not completed in this recording.")
+def final_attempt(attempts: Sequence[Attempt]) -> Attempt:
+    """The try whose numbers stand for the level: the last one won, else the last one."""
+    wins = [attempt for attempt in attempts if attempt.result == "win"]
+    return wins[-1] if wins else attempts[-1]
+
+
+def _unchecked(attempts: Sequence[Attempt], boosters: Dict[str, Optional[bool]],
+               blockers: Dict[str, Optional[bool]]) -> List[str]:
+    """Why a booster or blocker cell of the level is blank."""
+    sentences = []
     unknown_boosters = [name for name, value in boosters.items() if value is None]
     if unknown_boosters:
         sentences.append("Booster use not checked (%s): the booster counts could not be read."
@@ -531,9 +531,30 @@ def _notes(attempts: Sequence[Attempt], final: Attempt, boosters: Dict[str, Opti
         sentences.append("Blockers not checked (%s): %s."
                          % (", ".join(unknown_blockers), "the board could not be read" if unread
                             else "the rules give no icon to look for"))
+    return sentences
+
+
+def full_sentence(text: str) -> str:
+    """The text with a full stop, when it has no end of its own."""
+    return text if text.endswith((".", "!", "?")) else text + "."
+
+
+def level_notes(attempts: Sequence[Attempt], final: Attempt, doubts: Sequence[str],
+                opened_next: bool = False) -> str:
+    """Pre-filled Notes: the attempts in order, then every doubt in one plain sentence.
+    `opened_next`: an attempt without a result was followed straight by the next level."""
+    results = ", ".join("%s at %s %s" % (attempt.result, attempt.start.video,
+                                         timecode(attempt.start.ms)) for attempt in attempts)
+    sentences = ["Attempts: %s." % results]
+    if final.result != "win" and opened_next:
+        sentences.append("No result screen was seen, but the next level opened: the level may "
+                         "have been completed.")
+    elif final.result != "win":
+        sentences.append("Not completed in this recording.")
+    sentences += doubts
     for attempt in attempts:
         for problem in attempt.problems:
-            sentence = "Try %d: %s." % (attempt.try_number, problem)
+            sentence = "Try %d: %s" % (attempt.try_number, full_sentence(problem))
             if sentence not in sentences:
                 sentences.append(sentence)
     if not final.clip:
@@ -546,9 +567,8 @@ def build_rows(timeline: Timeline, facts: FeatureFacts, rules: Rules
     """The level rows and the two overview tables of the workbook."""
     levels = []
     opened = {attempt.index for attempt in next_level_opened(timeline.attempts)}
-    for attempts in _group_by_level(timeline.attempts):
-        wins = [attempt for attempt in attempts if attempt.result == "win"]
-        final = wins[-1] if wins else attempts[-1]
+    for attempts in group_by_level(timeline.attempts):
+        final = final_attempt(attempts)
         boosters = {booster.name: _booster_column(booster, attempts)
                     for booster in rules.boosters}
         blockers = {blocker.name: _blocker_column(blocker, attempts, facts.popups)
@@ -558,8 +578,9 @@ def build_rows(timeline: Timeline, facts: FeatureFacts, rules: Rules
         levels.append(LevelRow(level=final.level, attempts=len(attempts), final_attempt=final,
                                difficulty=final.difficulty or rules.difficulty.default,
                                metrics=metrics, boosters=boosters, blockers=blockers,
-                               notes=_notes(attempts, final, boosters, blockers,
-                                            any(a.index in opened for a in attempts)),
+                               notes=level_notes(attempts, final,
+                                                 _unchecked(attempts, boosters, blockers),
+                                                 any(a.index in opened for a in attempts)),
                                clip=final.clip))
     return (levels, blocker_overview(timeline.attempts, facts, rules),
             booster_overview(facts, rules), list(rules.level_metrics))
@@ -595,7 +616,7 @@ def blocker_overview(attempts: Sequence[Attempt], facts: FeatureFacts, rules: Ru
         description, source = _description(blocker.description,
                                            _popup_for(facts.popups, "blocker", blocker.name))
         rows.append(OverviewRow(
-            name=blocker.name, icon="icons/blocker_%s.png" % _file_safe(blocker.name)
+            name=blocker.name, icon="icons/blocker_%s.png" % file_safe(blocker.name)
             if blocker.icon_path else "", first_level=level,
             kind=blocker.placement, description=description, description_source=source,
             first_frame=evidence))
@@ -610,7 +631,7 @@ def booster_overview(facts: FeatureFacts, rules: Rules) -> List[OverviewRow]:
                                            _popup_for(facts.popups, "booster", booster.name))
         frame = facts.booster_icon_frames.get(booster.name)
         rows.append(OverviewRow(
-            name=booster.name, icon="icons/booster_%s.png" % _file_safe(booster.name)
+            name=booster.name, icon="icons/booster_%s.png" % file_safe(booster.name)
             if frame is not None and booster.icon_box is not None else "",
             first_level=facts.booster_first_level.get(booster.name), kind=booster.type,
             description=description, description_source=source, first_frame=frame,
@@ -618,7 +639,7 @@ def booster_overview(facts: FeatureFacts, rules: Rules) -> List[OverviewRow]:
     return rows
 
 
-def _file_safe(name: str) -> str:
+def file_safe(name: str) -> str:
     """A name as part of a file name: ASCII letters, digits and underscores only."""
     return "".join(character if character.isascii() and character.isalnum() else "_"
                    for character in name).lower()

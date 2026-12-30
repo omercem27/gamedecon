@@ -8,6 +8,7 @@ import os
 from typing import Dict, List, Sequence
 
 from .data import timecode
+from .features import file_safe
 from .model import Attempt, Frame
 
 PER_SHEET = 12            # thumbnails per attempt
@@ -24,8 +25,9 @@ JPEG_QUALITY = 85
 def sheet_frames(attempt: Attempt, frames: Sequence[Frame]) -> List[Frame]:
     """Evenly spaced frames from the start of the attempt to its result screen."""
     last = attempt.result_frame or attempt.end
+    parts = attempt.shown or [(attempt.start.session_ms, last.session_ms)]
     inside = [frame for frame in frames
-              if attempt.start.session_ms <= frame.session_ms <= last.session_ms]
+              if any(start <= frame.session_ms <= end for start, end in parts)]
     if len(inside) <= PER_SHEET:
         return inside
     step = (len(inside) - 1) / float(PER_SHEET - 1)
@@ -33,8 +35,9 @@ def sheet_frames(attempt: Attempt, frames: Sequence[Frame]) -> List[Frame]:
 
 
 def sheet_name(attempt: Attempt) -> str:
-    return "attempt_%03d_level_%s_try_%d_%s.jpg" % (attempt.index, attempt.level,
-                                                    attempt.try_number, attempt.result)
+    level = file_safe(attempt.level) if isinstance(attempt.level, str) else attempt.level
+    return "attempt_%03d_level_%s_try_%d_%s.jpg" % (attempt.index, level, attempt.try_number,
+                                                    attempt.result)
 
 
 def write_contact_sheets(attempts: Sequence[Attempt], frames: Sequence[Frame],

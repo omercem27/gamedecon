@@ -15,9 +15,12 @@ Conventions used throughout:
   writers can leave the cell empty instead of inventing a number.
 """
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple, Union
 
 Box = Tuple[float, float, float, float]  # x1, y1, x2, y2; 0-1; origin top-left
+
+# A level as the game names it: its number, or (only from answers.json) a word like "BOSS".
+LevelName = Union[int, str]
 
 # Confidence words, from least to most trusted. The order is what `lower_confidence` uses.
 CONFIDENCE_LEVELS = ("low", "medium", "high")
@@ -47,6 +50,9 @@ COVERAGE_KINDS = (
     "layout_uncertain", "evidence_unavailable", "missing_dependency", "clip_failed",
     "no_audio", "audio_unconfirmed", "rules_warning", "popup_unassigned", "counter_rounded",
     "attempt_cut_by_recording", "counter_out_of_order", "ad_may_continue",
+    # Only from answers.json (deliver.py):
+    "answer_not_sure", "answer_note", "answer_incomplete", "answers_unchecked", "question_open",
+    "question_settled",
 )
 
 # The keys of Coverage.stats, in the order they are reported.
@@ -83,6 +89,11 @@ def _flagged_confidence(problems: List[str], current: str, problem: str, confide
     if confidence:
         return lower_confidence(current, confidence)
     return current
+
+
+def level_text(level: Optional[LevelName], game: str = "") -> str:
+    """A level in running text: "3", or "Game 3" when the recording holds several games."""
+    return "%s %s" % (game, level) if game else "%s" % level
 
 
 @dataclass
@@ -148,7 +159,7 @@ class Frame:
     observed_screen: str = ""
     observed_level: Optional[int] = None
     screen: str = ""
-    level: Optional[int] = None
+    level: Optional[LevelName] = None
     # True when the level number was only readable after repairing
     # look-alike characters ("Level 1O" read as 10). The timeline caps such attempts at
     # medium confidence.
@@ -226,15 +237,19 @@ class CoverageItem:
     frame: Optional[FrameRef] = None
     end: Optional[FrameRef] = None
     count: int = 1
-    level: Optional[int] = None
+    level: Optional[LevelName] = None
     attempt_index: Optional[int] = None
 
 
 @dataclass
 class Coverage:
-    """The coverage report: fixed statistics (COVERAGE_STATS) plus every single item."""
+    """The coverage report: fixed statistics (COVERAGE_STATS) plus every single item.
+
+    `headline` replaces the first lines of the printed report; a workbook made from answers
+    has other numbers to state than one made with rules."""
     stats: Dict[str, float]
     items: List[CoverageItem]
+    headline: List[str] = field(default_factory=list)
 
 
 @dataclass
@@ -259,7 +274,7 @@ class ScreenRun:
     end: FrameRef                      # last line of the run
     duration_ms: int                   # sum of the lines' durations
     frames: int
-    level: Optional[int] = None
+    level: Optional[LevelName] = None
     inferred_frames: int = 0           # lines whose screen the state machine set
     restored: bool = False             # see Frame.restored
 
@@ -288,19 +303,30 @@ class BoardGrid:
 class BoardLayout:
     """What one board looked like on one frame."""
     frame: FrameRef
-    rows: int
-    cols: int
-    cells: List[List[str]]             # colour name, blocker name, or "empty"
+    rows: Optional[int]                # 0: no grid was found; None: the pieces lie on no grid
+    cols: Optional[int]                # (only answers.json says that), the counts still hold
+    cells: List[List[str]]             # colour name, blocker name, or "empty"; none when the
+    #                                    board was counted by eye (answers.json)
     color_counts: Dict[str, int]
     blocker_counts: Dict[str, int]
-    object_count: int                  # 4-connected same-colour groups of blocks
-    empty_cells: int
+    object_count: Optional[int]        # 4-connected same-colour groups of blocks
+    empty_cells: Optional[int]
     confidence: str = "high"
     problems: List[str] = field(default_factory=list)
     image: str = ""                    # paths relative to the output folder
     schematic: str = ""
     grid: Optional[BoardGrid] = None
     palette: Dict[str, str] = field(default_factory=dict)  # colour name -> "#rrggbb" as measured
+    counted_colors: Optional[int] = None   # only for a board counted by eye
+    missing_cells: Optional[int] = None    # the same: cells of the grid that are no board
+
+    def size(self) -> Optional[str]:
+        """"9x8" (columns x rows), or None when the pieces lie on no grid."""
+        return "%dx%d" % (self.cols, self.rows) if self.cols and self.rows else None
+
+    def color_count(self) -> Optional[int]:
+        """How many colours the board has (None = nobody counted them)."""
+        return len(self.color_counts) if self.cells else self.counted_colors
 
     def flag(self, problem: str, confidence: str = "") -> None:
         """Record a problem with this layout; the confidence can only stay or go down."""
@@ -315,8 +341,8 @@ class Attempt:
     `confidence` and `problems` are changed only through `flag`.
     """
     index: int                         # 1-based, session order
-    level: Optional[int]
-    level_source: str                  # "label" | "carried" | "counted"
+    level: Optional[LevelName]
+    level_source: str                  # "label" | "carried" | "counted" | "answered"
     try_number: int
     start: FrameRef                    # first play line
     end: FrameRef                      # last play line
@@ -354,6 +380,12 @@ class Attempt:
     # The boosters whose count could not be read during this attempt,
     # so one unreadable badge does not blank the other boosters' columns.
     boosters_unreadable: List[str] = field(default_factory=list)
+    # Filled only from answers.json (deliver.py):
+    game: str = ""                     # set only when the recording holds several games
+    label: str = ""                    # what the game shows instead of the number ("BOSS")
+    reward: Dict[str, float] = field(default_factory=dict)  # what the level paid, per currency
+    # The stretches (session ms) that clip and contact sheet show; empty = from start to result.
+    shown: List[Tuple[int, int]] = field(default_factory=list)
 
     def flag(self, problem: str, confidence: str = "") -> None:
         """Record a problem with this attempt; the confidence can only stay or go down.
@@ -362,6 +394,11 @@ class Attempt:
         no module can raise what another one lowered.
         """
         self.confidence = _flagged_confidence(self.problems, self.confidence, problem, confidence)
+
+    def name(self) -> str:
+        """The level in running text, with what the game shows instead of its number."""
+        shown = level_text(self.level, self.game)
+        return "%s (%s)" % (shown, self.label) if self.label else shown
 
 
 @dataclass
@@ -395,7 +432,7 @@ class CounterEvent:
     before: float
     after: float
     screen: str
-    level: Optional[int]
+    level: Optional[LevelName]
     attempt_index: Optional[int]
     label: str
     confidence: str = "high"
@@ -403,6 +440,7 @@ class CounterEvent:
     previous: Optional[FrameRef] = None  # last line that showed `before`
     hidden_ms: int = 0                 # how long the counter was not visible
     source: str = ""                   # what a reward popup named as its source ("reward" rules)
+    game: str = ""                     # as Attempt.game
 
     def flag(self, problem: str, confidence: str = "") -> None:
         """Record a problem with this event; the confidence can only stay or go down."""
@@ -453,7 +491,7 @@ class MetricColumn:
 @dataclass
 class LevelRow:
     """One row of the "Level Design Deconstruction" sheet."""
-    level: Optional[int]
+    level: Optional[LevelName]
     attempts: int
     final_attempt: Attempt
     difficulty: str
@@ -469,17 +507,17 @@ class OverviewRow:
     """One blocker or booster in the overview sheets."""
     name: str
     icon: str = ""                     # icon path relative to the output folder ("" = none)
-    first_level: Optional[int] = None
+    first_level: Optional[LevelName] = None
     kind: str = ""                     # blocker placement, or booster type
     description: str = ""
-    description_source: str = ""       # "rules" | "tutorial_popup" | ""
+    description_source: str = ""       # "rules" | "tutorial_popup" | "answers" | ""
     first_frame: Optional[FrameRef] = None
     or_earlier: bool = False           # first_level is only the latest it can be
 
     def first_level_cell(self) -> object:
         """What the workbook prints: 3, "3 or earlier", or None for an empty cell."""
         if self.first_level is not None and self.or_earlier:
-            return "%d or earlier" % self.first_level
+            return "%s or earlier" % self.first_level
         return self.first_level
 
 
@@ -505,8 +543,8 @@ class TimeSplit:
 class CurrencyTotals:
     """The economy of one currency counter over the session."""
     counter: str
-    earned: float
-    spent: float
+    earned: Optional[float]            # None: the balance moved, but no change was answered
+    spent: Optional[float]
     start_balance: Optional[float]
     end_balance: Optional[float]
     earned_by_level: Dict[str, float]
@@ -520,6 +558,12 @@ class CurrencyTotals:
     between_recordings: float = 0.0  # net change between recording files, in no total
     # Earned per source named by a reward popup; None = no "reward" rule adds to this counter.
     earned_by_source: Optional[Dict[str, float]] = None
+    # The same for what was paid: only from answers.json, where "source" names what was bought.
+    spent_by_source: Optional[Dict[str, float]] = None
+    # Only from answers.json: what the balance moved without a "money" entry; None = nothing.
+    unexplained: Optional[float] = None
+    # Only from answers.json: why the sums are less certain than they look, one sentence each.
+    remarks: Optional[List[str]] = None
 
 
 @dataclass
@@ -560,8 +604,10 @@ class Summary:
     economy: List[CurrencyTotals]
     coverage: Dict[str, float]
     gamedecon: str = ""          # the GameDecon version that wrote this analysis
-    ad_views: int = 0            # ads watched: runs of ad screens, short gaps joined
+    ad_views: int = 0            # ads watched: runs of ad screens, short gaps joined; from
+    #                              answers.json: the ads there, a resumed one not again
     cycles: Optional[List[Cycle]] = None  # only for games without levels that have resets
+    ads_by_kind: Optional[Dict[str, int]] = None  # forced, rewarded ...; only from answers.json
 
 
 @dataclass
@@ -582,3 +628,4 @@ class Analysis:
     author: str = ""
     metrics_title: str = "Level Metrics"   # row-1 title over the metric columns
     difficulties: List[str] = field(default_factory=lambda: list(DIFFICULTIES))
+    answered: bool = False             # made from answers.json (deliver.py), not with rules

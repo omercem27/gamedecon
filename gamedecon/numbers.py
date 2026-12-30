@@ -196,17 +196,18 @@ def _repaired_word(match: Match[str]) -> str:
 
 
 def parse_number(text: str, pattern: Optional[Pattern[str]] = None, decimals: bool = False,
-                 suffixes: str = DEFAULT_SUFFIXES) -> ParsedNumber:
+                 suffixes: str = DEFAULT_SUFFIXES, decimal_marks: str = "") -> ParsedNumber:
     """Read one number (a currency balance, a move count, a booster count) from `text`.
 
     Without `pattern` the first number-like token of the text is the number. With a
     `pattern` (from `compile_pattern`) its first group locates the number. The group must
     capture the whole token: when more of the number lies directly outside the match, the
     reading is "unparsed". `decimals` allows a decimal mark without a suffix ("12.5");
-    `suffixes` lists the suffix letters the counter may show.
+    `suffixes` lists the suffix letters the counter may show; `decimal_marks` the marks known
+    to stand before a fraction even when three digits follow ("0.125"; only `track` uses it).
     """
     def parse_token(token: str) -> Optional[Tuple[float, float]]:
-        return _parse_number_token(token, decimals, suffixes)
+        return _parse_number_token(token, decimals, suffixes, decimal_marks)
 
     return _read_text(text, pattern, suffixes, parse_token)
 
@@ -468,13 +469,13 @@ def _split_suffix(token: str, suffixes: str) -> Tuple[str, int]:
     return token, 0
 
 
-def _parse_number_token(token: str, decimals: bool,
-                        suffixes: str) -> Optional[Tuple[float, float]]:
+def _parse_number_token(token: str, decimals: bool, suffixes: str,
+                        decimal_marks: str = "") -> Optional[Tuple[float, float]]:
     """Read a whole token as a number. Returns (value, resolution) or None."""
     mantissa, multiplier = _split_suffix(token, suffixes)
     if multiplier:
         return _parse_suffixed_number(mantissa, multiplier)
-    return _parse_plain_number(token, decimals)
+    return _parse_plain_number(token, decimals, decimal_marks)
 
 
 def _digit_groups(text: str) -> Optional[Tuple[List[str], List[str]]]:
@@ -506,18 +507,21 @@ def _with_fraction(groups: List[str], multiplier: int) -> Optional[Tuple[float, 
     return value, multiplier / scale
 
 
-def _parse_plain_number(text: str, decimals: bool) -> Optional[Tuple[float, float]]:
+def _parse_plain_number(text: str, decimals: bool, decimal_marks: str = ""
+                        ) -> Optional[Tuple[float, float]]:
     """Read a number without a suffix: separators are grouping marks.
 
     With `decimals`, a final "." or "," that is not followed by exactly three digits is the
-    decimal mark ("12.5", "1,250.75"); followed by three digits it stays a grouping mark.
+    decimal mark ("12.5", "1,250.75"); followed by three digits it stays a grouping mark, unless
+    it is one of the `decimal_marks`.
     """
     split = _digit_groups(text)
     if split is None:
         return None
     groups, marks = split
     ends_with_decimal_mark = bool(marks) and marks[-1] in _DECIMAL_MARKS
-    if decimals and ends_with_decimal_mark and len(groups[-1]) != GROUP_SIZE:
+    if decimals and ends_with_decimal_mark and (len(groups[-1]) != GROUP_SIZE
+                                                or marks[-1] in decimal_marks):
         return _with_fraction(groups, 1)
     whole = _grouped_integer(groups)
     if whole is None:

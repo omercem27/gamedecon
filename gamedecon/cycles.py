@@ -131,14 +131,16 @@ def _cycle(name: str, number: int, frames: Sequence[Frame], readings: Sequence[C
 
 def reset_cycles(frames: Sequence[Frame], timeline: Timeline,
                  readings: Dict[str, List[CounterReading]], events: Sequence[CounterEvent],
-                 rules: Rules) -> Optional[List[Cycle]]:
+                 rules: Rules, ads: Optional[Sequence[int]] = None) -> Optional[List[Cycle]]:
     """The cycles of every currency that has reset screens, or None when the game has levels
-    or no such currency. Two counters for one balance each give their own cycles."""
+    or no such currency. Two counters for one balance each give their own cycles. `ads`: when
+    the ads started (session ms), when somebody counted them; else the ad screens tell."""
     currencies = [rule.name for rule in rules.counters if rule.kind == "currency"]
     resettable = [name for name in currencies if rules.resets_of(name)]
     if not rules.level.none or not resettable:
         return None
-    ads = [run.start.session_ms for run in ad_view_starts(timeline, rules.default)]
+    if ads is None:
+        ads = [run.start.session_ms for run in ad_view_starts(timeline, rules.default)]
     cycles = []
     for name in resettable:
         opening: Optional[_Split] = None

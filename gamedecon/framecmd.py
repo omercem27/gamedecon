@@ -14,7 +14,7 @@ from .media import grab
 from .model import FrameRef
 
 
-def _parse_box(text: str) -> Tuple[float, float, float, float]:
+def parse_box(text: str) -> Tuple[float, float, float, float]:
     try:
         values = tuple(float(part) for part in text.split(","))
     except ValueError:
@@ -41,7 +41,7 @@ def save_frame(video: str, moment: str, out_path: str, box: str = "", rules_path
         raise ValueError("Cannot find the recording %s." % video)
     _, ms = parse_moment(moment)
     fmt = "png" if out_path.lower().endswith(".png") else "jpg"
-    crop = _parse_box(box) if box else None
+    crop = parse_box(box) if box else None
     if board_cell:
         if not rules_path:
             raise ValueError("--board-cell needs --rules, to know where the board is.")

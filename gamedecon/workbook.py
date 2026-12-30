@@ -72,6 +72,13 @@ INTRO_BOX_BODY_ROWS = (13, 22)
 FOOTER = ("This document is a personal deconstruction. It is not affiliated with or endorsed "
           "by the game or its publisher.")
 POPUP_DRAFT_PREFIX = "Draft from the in-game popup: "
+# Where the values come from, on the cover page: with a rules file, or from answers.json.
+MEASURED_NOTE = ("Every value was read from the screen recording by GameDecon; the Coverage sheet "
+                 "lists everything that could not be read or had to be assumed, with the time to "
+                 "look at in the video.")
+ANSWERED_NOTE = ("Every value was seen in the screen recording by an agent, or computed from what "
+                 "it saw. The Coverage sheet lists every open question and every answer that is not "
+                 "certain.")
 
 
 class WorkbookUnavailable(Exception):
@@ -99,10 +106,16 @@ def safe_text(value: object) -> object:
 
 def put(ws: object, row: int, column: int, value: object) -> object:
     """Write one cell. Text that starts with "=" stays text (OCR can read "=" too)."""
-    cell = ws.cell(row=row, column=column, value=safe_text(value))  # type: ignore[attr-defined]
-    if isinstance(value, str) and value.startswith("="):
-        cell.data_type = "s"
+    cell = ws.cell(row=row, column=column)  # type: ignore[attr-defined]
+    set_value(cell, value)
     return cell
+
+
+def set_value(cell: object, value: object) -> None:
+    text = safe_text(value)
+    cell.value = text                  # type: ignore[attr-defined]
+    if isinstance(text, str) and text.startswith("="):
+        cell.data_type = "s"           # type: ignore[attr-defined]
 
 
 def merged(ws: object, cell_range: str, text: object, font: "Font", alignment: "Alignment",
@@ -111,7 +124,7 @@ def merged(ws: object, cell_range: str, text: object, font: "Font", alignment: "
     openpyxl copies the border of the top-left cell when the range is merged)."""
     first = cell_range.split(":")[0]
     cell = ws[first]  # type: ignore[index]
-    cell.value = safe_text(text)
+    set_value(cell, text)
     cell.font = font
     cell.alignment = alignment
     if fill is not None:
@@ -207,10 +220,9 @@ def build_introduction(ws: object, analysis: Analysis) -> None:
     ws.row_dimensions[5].height = 26.0  # type: ignore[attr-defined]
     game = analysis.game or "the recorded game"
     paragraph = ("This document is a level-by-level deconstruction of %s. It covers %d levels "
-                 "from a recording made on %s. Every value was read from the screen recording "
-                 "by GameDecon; the Coverage sheet lists everything that could not be read or "
-                 "had to be assumed, with the time to look at in the video."
-                 % (game, count, _recording_date(analysis)))
+                 "from a recording made on %s. %s"
+                 % (game, count, _recording_date(analysis),
+                    ANSWERED_NOTE if analysis.answered else MEASURED_NOTE))
     merged(ws, "B7:O10", paragraph, Font(size=12),
            Alignment(horizontal="left", vertical="top", wrap_text=True))
     for (first, last), (heading, bullets) in zip(INTRO_BOXES, intro_boxes(analysis)):
@@ -308,6 +320,7 @@ def _level_rows(ws: object, analysis: Analysis, notes_column: int) -> int:
 
 
 def _difficulty_dropdown(ws: object, last_row: int, names: Sequence[str]) -> None:
+    names = [str(safe_text(name)) for name in names]
     validation = DataValidation(type="list", formula1='"%s"' % ",".join(names),
                                 allow_blank=True, showDropDown=False)
     validation.showErrorMessage = True
@@ -343,7 +356,9 @@ def build_levels(ws: object, analysis: Analysis, out_dir: str, with_icons: bool)
     notes_column = _level_column_headers(ws, analysis, out_dir, with_icons)
     _level_group_headers(ws, analysis, notes_column)
     last_row = _level_rows(ws, analysis, notes_column)
-    ws.freeze_panes = "C3"  # type: ignore[attr-defined]
+    # With several games, the first metric column names the game and stays in sight.
+    several = any(attempt.game for attempt in analysis.timeline.attempts)
+    ws.freeze_panes = "D3" if several else "C3"  # type: ignore[attr-defined]
     if last_row >= FIRST_DATA_ROW:
         if analysis.difficulties:
             _difficulty_dropdown(ws, last_row, analysis.difficulties)
@@ -430,8 +445,10 @@ def build_summary(ws: object, analysis: Analysis, coverage_report: Sequence[str]
         ("Time on popups and offers (s)", split.overlays),
         ("Time on other screens (s)", round(split.other - split.unrecognised, 1)),
         ("Ads watched", summary.ad_views),
-        ("Unrecognised time (s)", split.unrecognised),
     ]
+    rows += [("Ads watched: %s" % kind, count)
+             for kind, count in (summary.ads_by_kind or {}).items()]
+    rows.append(("Unrecognised time (s)", split.unrecognised))
     for totals in summary.economy:
         name = totals.counter
         rows += [("%s earned" % name, totals.earned), ("%s spent" % name, totals.spent),
@@ -442,13 +459,20 @@ def build_summary(ws: object, analysis: Analysis, coverage_report: Sequence[str]
                  ("%s typical continue price" % name, totals.typical_continue_price),
                  ("%s earned per minute of play" % name, totals.earned_per_play_minute),
                  ("%s spent per minute of play" % name, totals.spent_per_play_minute)]
+        if totals.unexplained is not None:
+            rows.append(("%s moved without an answer why" % name, totals.unexplained))
+        if totals.remarks:
+            rows.append(("%s: not certain" % name, " ".join(totals.remarks)))
         rows += [("%s earned from %s" % (name, source), amount)
                  for source, amount in (totals.earned_by_source or {}).items()]
+        rows += [("%s spent on %s" % (name, source), amount)
+                 for source, amount in (totals.spent_by_source or {}).items()]
     rows += [(key, value) for key, value in summary.coverage.items()]
     rows.append(("Analysis id", summary.analysis_id))
     rows.append(("GameDecon version", summary.gamedecon))
     last = write_table(ws, (["Item", "Value"], [list(row) for row in rows]))
-    ws.column_dimensions["A"].width = 36.0  # type: ignore[attr-defined]
+    # The names of what paid and what was bought are the agent's, and longer.
+    ws.column_dimensions["A"].width = 60.0 if analysis.answered else 36.0  # type: ignore
     ws.column_dimensions["B"].width = 24.0  # type: ignore[attr-defined]
     put(ws, last + 2, 1, "Coverage report").font = Font(bold=True)
     for offset, line in enumerate(coverage_report, 3):

@@ -11,15 +11,20 @@ a time. When all slices of a video are finished they are merged into ocr.jsonl. 
 file has exactly the lines a single scan would write, because the sampling instants never
 move. Each slice file is itself resumable, so an interrupted run continues where it stopped.
 """
+import contextlib
+import fcntl
 import glob
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 from dataclasses import asdict, dataclass, field
-from typing import Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, Iterator, List, Optional, Sequence, Tuple
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BIN = os.path.join(ROOT, "bin")
@@ -68,26 +73,45 @@ def tool_is_outdated(name: str) -> bool:
     return any(os.path.getmtime(source) > built for source in tool_sources(name))
 
 
+_building = threading.Lock()
+
+
 def build_tool(name: str) -> str:
     """Return the path of a compiled Swift tool, compiling it first when needed.
 
     Compiling needs the Xcode command line tools; without them the owner gets the one
-    command that installs them.
+    command that installs them. Threads and other commands that need the same tool wait for the
+    one that compiles it, and a tool is put into its place in one step, so none is started or
+    overwritten half-written.
     """
     exe = os.path.join(BIN, name)
     if not tool_is_outdated(name):
         return exe
+    os.makedirs(BIN, exist_ok=True)
+    with _building:
+        folder = os.open(BIN, os.O_RDONLY)
+        try:
+            fcntl.flock(folder, fcntl.LOCK_EX)
+            if tool_is_outdated(name):
+                _compile(name, exe)
+        finally:
+            os.close(folder)               # this also gives the lock back
+    return exe
+
+
+def _compile(name: str, exe: str) -> None:
     if shutil.which("swiftc") is None:
         raise ToolError("The Swift compiler is missing. Install the Xcode command line tools "
                         "with: xcode-select --install")
-    os.makedirs(BIN, exist_ok=True)
     print("Building the %s tool (only needed once) ..." % name, flush=True)
-    command = SWIFT_COMPILER + tool_sources(name) + ["-o", exe]
-    result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                            universal_newlines=True)
-    if result.returncode != 0:
-        raise ToolError("Building the %s tool failed:\n%s" % (name, result.stdout.strip()))
-    return exe
+    with tempfile.TemporaryDirectory(prefix=".build-", dir=BIN) as folder:
+        built = os.path.join(folder, name)
+        result = subprocess.run(SWIFT_COMPILER + tool_sources(name) + ["-o", built],
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                universal_newlines=True)
+        if result.returncode != 0:
+            raise ToolError("Building the %s tool failed:\n%s" % (name, result.stdout.strip()))
+        os.replace(built, exe)
 
 
 def explain_failure(name: str, code: int, stderr: str) -> str:
@@ -304,6 +328,50 @@ def part_line_count(item: Slice) -> int:
 
 # --- Running all slices -------------------------------------------------------------------
 
+_reading: Dict[str, int] = {}      # the folders this process reads into, with their open handle
+
+
+@contextlib.contextmanager
+def reading_lock(out_dir: str) -> Iterator[int]:
+    """Only one command at a time may read recordings into a folder. The scan processes inherit
+    the lock (the handle is given to them), so it also holds while some of them are left over from
+    a command that was killed. It ends with the last of them; no file is left behind."""
+    folder = os.path.realpath(out_dir)
+    if folder in _reading:
+        yield _reading[folder]
+        return
+    os.makedirs(folder, exist_ok=True)
+    handle = os.open(folder, os.O_RDONLY)
+    try:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            raise ToolError("Another command is reading recordings into %s (or its last processes are "
+                            "still running). Wait until it is finished; if you stopped it, wait a "
+                            "few minutes and run this again: it goes on where that one stopped."
+                            % out_dir)
+        _reading[folder] = handle
+        yield handle
+    finally:
+        _reading.pop(folder, None)
+        os.close(handle)
+
+
+@contextlib.contextmanager
+def _ending_on_sigterm() -> Iterator[None]:
+    """`kill` ends the command like Ctrl-C: the scan processes are stopped too."""
+    def stop(number: int, frame: object) -> None:
+        raise KeyboardInterrupt
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    before = signal.signal(signal.SIGTERM, stop)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, before)
+
+
 def describe_video(prefix: str, path: str, settings: ScanSettings) -> VideoScan:
     """Ask scan for the header it would write for the whole video."""
     if not os.path.exists(path):
@@ -371,10 +439,12 @@ class _Progress:
 
 def _start_slice(item: Slice, video: VideoScan, settings: ScanSettings, jobs_total: int
                  ) -> Tuple[subprocess.Popen, object]:
+    lock = _reading.get(os.path.realpath(os.path.dirname(os.path.dirname(item.part))))
     log = open(item.part + ".log", "w", encoding="utf-8")
     process = subprocess.Popen([build_tool("scan")] + slice_arguments(item, video, settings,
                                                                       jobs_total),
-                               stdout=subprocess.DEVNULL, stderr=log)
+                               stdout=subprocess.DEVNULL, stderr=log,
+                               pass_fds=() if lock is None else (lock,))
     return process, log
 
 
@@ -426,6 +496,12 @@ def scan_videos(videos: Sequence[Tuple[str, str]], out_dir: str, settings: ScanS
     `videos` is a list of (prefix, path). Videos already complete in ocr.jsonl are skipped;
     unfinished slices continue where they stopped.
     """
+    with reading_lock(out_dir), _ending_on_sigterm():
+        return _scan_videos(videos, out_dir, settings, jobs, say)
+
+
+def _scan_videos(videos: Sequence[Tuple[str, str]], out_dir: str, settings: ScanSettings,
+                 jobs: int, say: Callable[[str], None]) -> bool:
     ocr_path = os.path.join(out_dir, "ocr.jsonl")
     parts_dir = os.path.join(out_dir, PARTS_FOLDER)
     jobs = max(1, min(jobs, os.cpu_count() or 1))

@@ -159,6 +159,10 @@ func grabGroup(_ times: [Int], source: VideoSource, options: GrabOptions) throws
   let size = decodedSize(of: source, forDisplayWidth: options.width)
   let frames = try makeFrameReader(source, from: prerollStart(before: times[0], source: source),
                                    to: .positiveInfinity, decodedWidth: size.width, decodedHeight: size.height)
+  // Reading stops at the last wanted frame, not at the end of the video. A reader that is left
+  // like that keeps its decoder and its decoded frames in memory until the tool ends: with
+  // hundreds of groups in a long recording that is many gigabytes.
+  defer { frames.reader.cancelReading() }
   var next = 0
   var onScreen: StoredFrame?
   var missing: [Int] = []
@@ -196,7 +200,7 @@ func runGrab(_ options: GrabOptions, source: VideoSource) throws {
   let wanted = options.times.filter { !FileManager.default.fileExists(atPath: outputURL(for: $0, options: options).path) }
   var missing: [Int] = []
   for group in readerGroups(wanted) {
-    missing += try grabGroup(group, source: source, options: options)
+    missing += try autoreleasepool { try grabGroup(group, source: source, options: options) }
   }
   for milliseconds in missing {
     printError("no frame at \(milliseconds) ms in \(source.path) (the video is \(source.durationMilliseconds) ms long)")

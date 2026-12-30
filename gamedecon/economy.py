@@ -6,6 +6,7 @@ a drop on a continue offer a continue, a drop that matches a booster's price a b
 rules are listed, in order, in docs/DESIGN_RULES.md ("Economy events"); the first
 one that matches wins.
 """
+import math
 import statistics
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Sequence
@@ -14,7 +15,7 @@ from .counters import (STALE_GAP_MS, STALE_MAX_MS, VALUE_STATUSES, Change, count
                        read_one)
 from .features import fill_balances
 from .model import (Attempt, BoosterUse, CounterEvent, CounterReading, CurrencyTotals, Frame,
-                    FrameRef, ScreenRun, Timeline, VideoInfo)
+                    FrameRef, ScreenRun, Timeline, VideoInfo, level_text)
 from .rules import DEFAULT_SUFFIXES, CounterRule, RewardRule, Rules
 
 # How many sampling steps a counter may be out of view before a change is less certain: a
@@ -538,58 +539,74 @@ def _first_and_last(series: Sequence[CounterReading]) -> List[Optional[float]]:
     return [values[0], values[-1]] if values else [None, None]
 
 
-def _per_minute(amount: float, play_ms: int) -> Optional[float]:
-    return round(amount / (play_ms / MS_PER_MINUTE), 1) if play_ms > 0 else None
+def _rate(amount: float, per: float, small_amounts: bool) -> Optional[float]:
+    """An amount per something, with one decimal; `small_amounts`: with three digits that count,
+    because 0.045 dollars a minute are not 0."""
+    if per <= 0:
+        return None
+    rate = amount / per
+    digits = 2 - math.floor(math.log10(abs(rate))) if small_amounts and rate else 1
+    return round(rate, max(1, digits))
 
 
 def currency_totals(events: Sequence[CounterEvent], readings: Dict[str, List[CounterReading]],
                     timeline: Timeline, rules: Rules) -> List[CurrencyTotals]:
-    """The brief's economy numbers per currency: earned, spent, per level, per fail, per
-    continue and per minute of play. Changes between recording files count in no total."""
-    play_ms = sum(attempt.play_ms for attempt in timeline.attempts) or sum(
-        run.duration_ms for run in timeline.runs if run.role == "play")
-    failed = {attempt.index for attempt in timeline.attempts if attempt.result == "fail"}
+    """The economy numbers of every currency counter of the rules."""
     totals = []
     for rule in rules.counters:
         if rule.kind != "currency":
             continue
-        mine = [event for event in events
-                if event.counter == rule.name and event.label not in NOT_EARNED_OR_SPENT]
-        earned_by_level: Dict[str, float] = {}
-        earned_by_label: Dict[str, float] = {}
-        spent_by_label: Dict[str, float] = {}
-        for event in mine:
-            if event.delta > 0:
-                earned_by_label[event.label] = earned_by_label.get(event.label, 0) + event.delta
-                if event.level is not None:
-                    key = str(event.level)
-                    earned_by_level[key] = earned_by_level.get(key, 0) + event.delta
-            else:
-                spent_by_label[event.label] = spent_by_label.get(event.label, 0) - event.delta
-        earned = round(sum(earned_by_label.values()), 9)
-        spent = round(sum(spent_by_label.values()), 9)
-        earned_by_label = {label: round(amount, 9) for label, amount in earned_by_label.items()}
-        spent_by_label = {label: round(amount, 9) for label, amount in spent_by_label.items()}
-        earned_by_level = {level: round(amount, 9) for level, amount in earned_by_level.items()}
-        spent_in_fails = sum(-event.delta for event in mine
-                             if event.delta < 0 and event.attempt_index in failed)
-        continues = [-event.delta for event in mine if event.label == "continue"]
         start, end = _first_and_last(readings.get(rule.name, []))
         sources = [screen.reward.source for screen in rules.screens
                    if screen.reward is not None and screen.reward.counter == rule.name]
-        by_source = {source: round(sum(event.delta for event in mine if event.source == source), 9)
-                     for source in sources}
-        others = [event for event in events if event.counter == rule.name]
-        reset = round(sum(-event.delta for event in others if event.label == "reset"), 9)
-        between = round(sum(event.delta for event in others
-                            if event.label == "between_recordings"), 9)
-        totals.append(CurrencyTotals(
-            counter=rule.name, earned=earned, spent=spent, start_balance=start, end_balance=end,
-            earned_by_level=earned_by_level, earned_by_label=earned_by_label,
-            spent_by_label=spent_by_label,
-            spend_per_fail=round(spent_in_fails / len(failed), 1) if failed else None,
-            typical_continue_price=statistics.median(continues) if continues else None,
-            earned_per_play_minute=_per_minute(earned, play_ms),
-            spent_per_play_minute=_per_minute(spent, play_ms), reset=reset,
-            between_recordings=between, earned_by_source=by_source or None))
+        totals.append(totals_of(rule.name, events, timeline, start, end, sources))
     return totals
+
+
+def totals_of(counter: str, events: Sequence[CounterEvent], timeline: Timeline,
+              start: Optional[float], end: Optional[float], sources: Sequence[str],
+              play_ms: Optional[int] = None, small_amounts: bool = False) -> CurrencyTotals:
+    """The brief's economy numbers of one currency: earned, spent, per level, per fail, per
+    continue and per minute of play. Changes between recording files count in no total.
+    `play_ms`: the time played, when somebody knows it better than the attempts do.
+    `small_amounts`: rates below 10 keep three digits that count instead of one decimal."""
+    if play_ms is None:
+        play_ms = sum(attempt.play_ms for attempt in timeline.attempts) or sum(
+            run.duration_ms for run in timeline.runs if run.role == "play")
+    failed = {attempt.index for attempt in timeline.attempts if attempt.result == "fail"}
+    mine = [event for event in events
+            if event.counter == counter and event.label not in NOT_EARNED_OR_SPENT]
+    earned_by_level: Dict[str, float] = {}
+    earned_by_label: Dict[str, float] = {}
+    spent_by_label: Dict[str, float] = {}
+    for event in mine:
+        if event.delta > 0:
+            earned_by_label[event.label] = earned_by_label.get(event.label, 0) + event.delta
+            if event.level is not None:
+                key = level_text(event.level, event.game)
+                earned_by_level[key] = earned_by_level.get(key, 0) + event.delta
+        else:
+            spent_by_label[event.label] = spent_by_label.get(event.label, 0) - event.delta
+    earned = round(sum(earned_by_label.values()), 9)
+    spent = round(sum(spent_by_label.values()), 9)
+    earned_by_label = {label: round(amount, 9) for label, amount in earned_by_label.items()}
+    spent_by_label = {label: round(amount, 9) for label, amount in spent_by_label.items()}
+    earned_by_level = {level: round(amount, 9) for level, amount in earned_by_level.items()}
+    spent_in_fails = sum(-event.delta for event in mine
+                         if event.delta < 0 and event.attempt_index in failed)
+    continues = [-event.delta for event in mine if event.label == "continue"]
+    by_source = {source: round(sum(event.delta for event in mine if event.source == source), 9)
+                 for source in sources}
+    others = [event for event in events if event.counter == counter]
+    reset = round(sum(-event.delta for event in others if event.label == "reset"), 9)
+    between = round(sum(event.delta for event in others
+                        if event.label == "between_recordings"), 9)
+    return CurrencyTotals(
+        counter=counter, earned=earned, spent=spent, start_balance=start, end_balance=end,
+        earned_by_level=earned_by_level, earned_by_label=earned_by_label,
+        spent_by_label=spent_by_label,
+        spend_per_fail=_rate(spent_in_fails, len(failed), small_amounts),
+        typical_continue_price=statistics.median(continues) if continues else None,
+        earned_per_play_minute=_rate(earned, play_ms / MS_PER_MINUTE, small_amounts),
+        spent_per_play_minute=_rate(spent, play_ms / MS_PER_MINUTE, small_amounts), reset=reset,
+        between_recordings=between, earned_by_source=by_source or None)

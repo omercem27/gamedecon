@@ -1,4 +1,78 @@
-# GameDecon 0.2: hand-over summary
+# GameDecon for developers
+
+## The structure since 0.3: the agent answers, the code checks
+
+An agent looks at the recording and writes what it found into `answers.json`. The code does not
+interpret a recording any more; it reads, shows, measures, checks and writes.
+
+```
+recordings --read--> OUT/ocr.jsonl, run.json --look, text, track--> the agent --> answers.json
+                                                                        ^              |
+                                                                        +--- check <---+
+                                                                                       |
+                                          deconstruction.xlsx, clips, report <--build--+
+```
+
+**Why.** In the rules way, one rules file per game drives code that interprets every frame. Every
+new kind of game brought cases the code did not know, and a wrong result looked as sure as a right
+one. On two recordings the code was never tuned on (two runs each, 187 questions), an agent with
+nothing but the text and the frames was right in 99% of the answers, the rules way in 95%, at about
+half the tokens (148k against 279k). What the agent still got wrong were places it had not looked at
+closely, such as an ad between the last move and the win screen. Those can be found without knowing
+the game, and that is the job of `check`.
+
+| Part | Files | Job |
+|---|---|---|
+| Contract | `docs/ANSWERS.md`, `answers.py` | the keys; reads the file into typed objects and reports all problems of shape at once |
+| Reading | `pipeline.py` (`read_recordings`), `tools.py`, `swift/` | text and sound into OUT; shared with the rules way |
+| Tools for the agent | `look.py`, `edges.py`, `textline.py`, `track.py`, `stretch.py` | contact sheets of a stretch, counted grids over their frames; which frames show an edge; text changes; one number over time; naming a stretch or a moment |
+| Checking | `check.py` with `check_sums.py`, `check_levels.py`, `check_values.py`, `check_edges.py` | contradictions and unseen places as questions: what the answers say about each other; balances, moves and timers against the text; starts, ends and results against the text |
+| | `signs.py`, `findings.py`, `compare.py` | what the text of a recording says about its own game (level label, counters, win texts); questions, their ids and commands; differences between two answers |
+| Delivery | `deliver.py`, and with the rules way `economy.py`, `cycles.py`, `report.py`, `workbook.py` | totals, workbook, clips, report |
+| Instructions | `.claude/skills/gamedecon/SKILL.md` | how the agent works, in the order that needs the fewest pictures; the traps that caused wrong answers. No definitions: those are in `docs/ANSWERS.md` |
+
+Two small files connect the parts: `OUT/looked.jsonl` (which moments and which part of the frame
+every `look` showed, so that `check` knows what nobody looked at) and `OUT/boards_checked.json`
+(each grid as it was drawn, so that `check` knows which boards were not drawn since they were last
+changed).
+
+Rules to keep:
+
+- **The code knows no game.** A question of `check` must make sense for any game. When a new game
+  goes wrong, first ask which contradiction would have shown it, or which trap is missing in the
+  skill; do not add code that recognises the game.
+- **The agent never computes.** Totals, play times and shares come from the entries, in one place.
+- **Nothing is silent.** `check` asks, the agent looks and corrects or settles with a reason, and
+  the settled questions are listed in the workbook.
+- **Blank is not zero.** `deliver.py` writes 0 or FALSE only when the answers say so. "Earned 0"
+  needs a money entry or a balance that stood still, a blocker FALSE needs a counted board.
+- **What the answers mean is decided in `docs/ANSWERS.md`**, and `deliver.py` follows it: the time
+  from a level's end to its result screen counts as result, a resumed ad adds time but no ad, a
+  booster that lasts counts in every level it runs through and is one use, and a board without a
+  grid still has its counts. Another game played inside a level that went on later keeps its own
+  time, uses and money (`answers.interruptions`, `deliver.other_games`). What another currency gains
+  within 5 s after a reset belongs to the cycle the reset closed.
+- **A sum says what it rests on.** `CurrencyTotals.remarks` ("Not certain" in the report, a row in the
+  Summary sheet) names an end balance that was added up instead of read, and the changes that are
+  not sure.
+- **Times are seconds everywhere in the new way**, also behind a recording's name: `v2:11.5`
+  (`stretch.typed_moment`). Only `gamedecon frame`, of the rules way, reads `v2:11500` as milliseconds.
+- **Personal text stays in.** `text` and `track` replace mail addresses (`stretch.without_addresses`);
+  the workbook quotes nothing from the screen.
+- **The rules way must not change with the new way.** Where both share code, the difference is an
+  argument (`totals_of(small_amounts=)`) or `analysis.answered`.
+- **`report.md` is short.** It lists open questions, unsure answers and unexplained time, and only
+  counts the notes and settled questions, which stand in the Coverage sheet and `coverage.csv`.
+- A new key goes into `docs/ANSWERS.md`, `answers.py` and the skill together.
+- **The proof** is `tools/check_answers.py` (part of `make check`): on the generated demo, answers made
+  from its truth file (`tools/demo_answers.py`) pass `check` without a contradiction or a doubted value,
+  and the numbers of the workbook equal the truth.
+
+The rules way (`run`, `discover`, `assess`, `agent`, `analyze`, `verify`; `docs/RULES.md`,
+`docs/DESIGN_RULES.md`, skill `gamedecon-rules`) still works as before. The rest of this document is
+about it.
+
+## GameDecon 0.2: hand-over summary
 
 This round implemented all five items of `docs/AGENT_BRIEF.md`. The pipeline now reads a
 recording (or several files of one session), builds the timeline with a state machine,

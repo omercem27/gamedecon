@@ -1,5 +1,19 @@
 """Command line: python3 -m gamedecon <command> ...
 
+  An agent answers, GameDecon measures, checks and writes (docs/ANSWERS.md):
+
+  read         read the text and sound of the recordings
+  look         contact sheets of any stretch, with times; remembers what was looked at
+               (--edges: the frames around every answered start, end and result)
+  text         the text on screen, only where it changes; answered ads are left out
+  track        how one number on screen changes (coins, moves, a timer), also per level
+  boards       draw the counted grids of answers.json over their frames
+  check        everything in answers.json that is contradictory or not looked at
+  compare      where two answers of the same recording differ
+  build        the workbook, clips and report from answers.json
+
+  The way of version 0.2, with a rules file per game (docs/RULES.md):
+
   run          recordings -> text -> timeline, economy, boards -> workbook, in one go
                (without --rules: only read the text, the first step for a new game)
   discover     summarise what the recording shows and write draft rules (no model)
@@ -21,7 +35,7 @@ from typing import List, Optional, Sequence
 from . import __version__
 from .data import ScanFileError, load_scan, parse_moment, timecode
 from .rules import RulesError, load_rules
-from .tools import DEFAULT_JOBS, ScanSettings, ToolError
+from .tools import DEFAULT_JOBS, ScanSettings, ToolError, reading_lock
 
 DEFAULT_OUT = "gamedecon-out"
 
@@ -130,7 +144,80 @@ def build_parser() -> argparse.ArgumentParser:
 
     check = commands.add_parser("check-rules", help="check a rules file")
     check.add_argument("rules")
+    add_answer_commands(commands)
     return parser
+
+
+def add_answer_commands(commands: "argparse._SubParsersAction") -> None:
+    """The commands around answers.json."""
+    def command(name: str, text: str) -> argparse.ArgumentParser:
+        parser = commands.add_parser(name, help=text)
+        parser.add_argument("--out", default=DEFAULT_OUT, help="the folder of the recording")
+        return parser
+
+    def stretch(parser: argparse.ArgumentParser) -> None:
+        parser.add_argument("--video", default="", help="v1, v2 ... (default: all, or v1 with a "
+                                                        "time)")
+        parser.add_argument("--from", dest="start", default="", help="from this time (12:34.5 or "
+                                                                     "seconds)")
+        parser.add_argument("--to", dest="end", default="", help="up to this time")
+        parser.add_argument("--box", default="", help="only x1,y1,x2,y2 (fractions of the frame)")
+
+    def answers(parser: argparse.ArgumentParser) -> None:
+        parser.add_argument("--answers", default="", help="default: OUT/../answers.json")
+
+    read = commands.add_parser("read", help="read the text and sound of the recordings")
+    read.add_argument("videos", nargs="+", help="one or more recordings of one session, in order")
+    read.add_argument("--out", default=DEFAULT_OUT, help="output folder")
+    read.add_argument("--fresh", action="store_true", help="start over in the output folder")
+    add_scan_options(read)
+
+    look = command("look", "contact sheets of a stretch, with times")
+    stretch(look)
+    look.add_argument("--step", type=float, default=0.0, help="seconds between two pictures "
+                      "(default: as fits one sheet, at least 0.25)")
+    look.add_argument("--at", default="", help="these moments only, comma separated; with several "
+                      "recordings: 880.5,v2:11.5")
+    look.add_argument("--width", type=int, default=0, help="width of one picture in pixels")
+    look.add_argument("--unseen", action="store_true", help="only what was not looked at yet")
+    look.add_argument("--ranges", default="", help="several stretches on shared sheets: "
+                      "53-58/0.25,v2:120-150/2 (from-to/step, a recording before the first time)")
+    look.add_argument("--edges", nargs="?", const="all", default="", choices=("all", "unseen", "breaks"),
+                      help="the frames around every answered start, end and result of levels and "
+                           "ads (without levels: of breaks too); unseen: only those without a "
+                           "picture yet; breaks: the starts and ends of breaks")
+    answers(look)
+
+    text = command("text", "the text on screen, where it changes")
+    stretch(text)
+    text.add_argument("--find", default="", help="only texts that match this pattern")
+    text.add_argument("--limit", type=int, default=200, help="most lines to print")
+    text.add_argument("--all", action="store_true",
+                      help="also what is inside answered ads, and every line of quick stretches")
+    answers(text)
+
+    track = command("track", "how one number on screen changes")
+    stretch(track)
+    track.add_argument("--pattern", default="", help="pattern with {number}, as in rules files")
+    track.add_argument("--kind", choices=("number", "timer"), default="number")
+    track.add_argument("--decimals", nargs="?", const="auto", choices=("auto", "3"),
+                       help="12.50 has cents; --decimals 3: 1.125 has three decimals")
+    track.add_argument("--json", action="store_true", help="print the changes as money entries")
+    track.add_argument("--currency", default="", help="with --json: the name of the currency")
+    track.add_argument("--levels", action="store_true", help="one table with the first and last "
+                       "value in every answered level (moves; a timer with --kind timer)")
+    track.add_argument("--game", default="", help="with --levels: only the levels of this game")
+    answers(track)
+
+    answers(command("boards", "draw the counted grids over their frames"))
+    answers(command("check", "what in answers.json is contradictory or not looked at"))
+    compare = command("compare", "where two answers of the same recording differ")
+    compare.add_argument("first")
+    compare.add_argument("second")
+    build = command("build", "the workbook, clips and report from answers.json")
+    answers(build)
+    build.add_argument("--author", default="")
+    add_clip_options(build)
 
 
 # --- Commands -----------------------------------------------------------------------------
@@ -231,7 +318,66 @@ def command_agent(args: argparse.Namespace) -> int:
     return 0
 
 
-COMMANDS = {"run": command_run, "discover": command_discover, "assess": command_assess,
+def answers_path(args: argparse.Namespace) -> str:
+    """The game's answers.json lies next to its output folder."""
+    from .answers import ANSWERS_NAME
+    return args.answers or os.path.join(os.path.dirname(os.path.abspath(args.out)), ANSWERS_NAME)
+
+
+def command_read(args: argparse.Namespace) -> int:
+    from .pipeline import RunOptions, read_recordings
+    with reading_lock(args.out):
+        read_recordings(RunOptions(videos=args.videos, rules_path="", out_dir=args.out,
+                                   settings=scan_settings(args), jobs=args.jobs, regions=False,
+                                   fresh=args.fresh))
+    return 0
+
+
+def command_look(args: argparse.Namespace) -> int:
+    from .look import look
+    return look(args.out, args.video, args.start, args.end, args.box, args.step, args.at,
+                args.width, args.unseen, args.ranges, args.edges, answers_path(args))
+
+
+def command_text(args: argparse.Namespace) -> int:
+    from .look import text_changes
+    return text_changes(args.out, args.video, args.start, args.end, args.box, args.find,
+                        args.limit, answers_path(args), args.all)
+
+
+def command_track(args: argparse.Namespace) -> int:
+    from .track import track
+    return track(args.out, args.video, args.start, args.end, args.box, args.pattern, args.kind,
+                 bool(args.decimals), args.json, places=3 if args.decimals == "3" else 0,
+                 currency=args.currency, levels=args.levels, answers_path=answers_path(args),
+                 game=args.game)
+
+
+def command_boards(args: argparse.Namespace) -> int:
+    from .look import draw_boards
+    return draw_boards(args.out, answers_path(args))
+
+
+def command_check(args: argparse.Namespace) -> int:
+    from .check import check
+    return check(args.out, answers_path(args))
+
+
+def command_compare(args: argparse.Namespace) -> int:
+    from .compare import compare
+    return compare(args.out, args.first, args.second)
+
+
+def command_build(args: argparse.Namespace) -> int:
+    from .deliver import deliver
+    deliver(args.out, answers_path(args), args.author, clips=args.clips,
+            clip_seconds=args.clip_seconds)
+    return 0
+
+
+COMMANDS = {"read": command_read, "look": command_look, "text": command_text,
+            "track": command_track, "boards": command_boards, "check": command_check,
+            "compare": command_compare, "build": command_build, "run": command_run, "discover": command_discover, "assess": command_assess,
             "agent": command_agent, "analyze": command_analyze, "verify": command_verify,
             "grep": command_grep, "frame": command_frame, "check-rules": command_check_rules}
 
@@ -239,6 +385,7 @@ COMMANDS = {"run": command_run, "discover": command_discover, "assess": command_
 def main(argv: Optional[Sequence[str]] = None) -> None:
     """Parse the command line and run the command; errors end with a plain message."""
     from .agent import AgentError
+    from .answers import AnswersError
     from .pipeline import PipelineError
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -247,8 +394,12 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         sys.exit(1)
     try:
         sys.exit(COMMANDS[args.command](args))
-    except (RulesError, ScanFileError, PipelineError, ToolError, ValueError, AgentError) as error:
+    except (RulesError, ScanFileError, PipelineError, ToolError, ValueError, AgentError,
+            AnswersError) as error:
         sys.exit("gamedecon: %s" % error)
+    except BrokenPipeError:            # the reader (head, less) has seen enough
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        sys.exit(0)
     except KeyboardInterrupt:
         sys.exit("\ngamedecon: stopped. Run the same command again to continue where it stopped.")
 

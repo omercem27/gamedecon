@@ -14,7 +14,10 @@ from typing import Callable, Dict, List, Optional, Sequence
 from .columns import (Table, attempts_table, counters_table, coverage_table, economy_table,
                       frames_table, levels_table, screens_table)
 from .data import timecode
-from .model import Analysis, CurrencyTotals, Cycle, Summary
+from .model import Analysis, CurrencyTotals, Cycle, Summary, level_text
+
+DECIMALS = 6          # of an amount; what lies behind them is the noise of adding
+MOST_SOURCES = 10     # report.md names this many of the largest sources; the workbook all
 
 
 def write_atomically(path: str, write: Callable[[object], None],
@@ -63,7 +66,21 @@ def _money(value: object) -> str:
     return ("%.2f" % number).rstrip("0").rstrip(".")
 
 
-def _time_section(summary: Summary) -> List[str]:
+def exact_amount(value: object, sign: bool = False) -> str:
+    """An amount of an answer as the workbook has it: every digit, and never as 1.2e+06."""
+    if value is None:
+        return "-"
+    number = round(float(value), DECIMALS) or 0.0  # type: ignore[arg-type]
+    text = ("%.*f" % (DECIMALS, number)).rstrip("0").rstrip(".")
+    return "+" + text if sign and number > 0 else text
+
+
+def _printer(analysis: Analysis) -> Callable[[object], str]:
+    return exact_amount if analysis.answered else _money
+
+
+def _time_section(analysis: Analysis) -> List[str]:
+    summary = analysis.summary
     split = summary.time_split
     session = sum(split.parts()) or 1.0
     lines = ["## Where the time went", "", "| Part | Seconds | Share |", "|---|---:|---:|"]
@@ -73,7 +90,12 @@ def _time_section(summary: Summary) -> List[str]:
                            ("Other screens", round(split.other - split.unrecognised, 1)),
                            ("Unrecognised", split.unrecognised)):
         lines.append("| %s | %.1f | %.0f%% |" % (label, seconds, 100 * seconds / session))
-    lines += ["", "Ads watched: %d (ad screens in a row count as one ad)." % summary.ad_views]
+    lines += ["", "Ads watched: %d (%s)." % (
+        summary.ad_views, "one that went on after the player looked away counts once"
+        if analysis.answered else "ad screens in a row count as one ad")]
+    if summary.ads_by_kind:
+        lines.append("By kind: %s." % ", ".join("%d %s" % (count, kind) for kind, count
+                                                in summary.ads_by_kind.items()))
     lines += ["", "| Screen | Seconds | Share |", "|---|---:|---:|"]
     for screen, seconds in summary.screen_seconds.items():
         lines.append("| %s | %.1f | %.0f%% |" % (screen, seconds,
@@ -81,12 +103,15 @@ def _time_section(summary: Summary) -> List[str]:
     return lines
 
 
-def _levels_section(summary: Summary) -> List[str]:
+def _levels_section(analysis: Analysis) -> List[str]:
+    names = {level_text(attempt.level, attempt.game): attempt.name()
+             for attempt in analysis.timeline.attempts}
     lines = ["## Levels", "", "| Level | Attempts | Wins | Fails | Avg attempt (s) |",
              "|---:|---:|---:|---:|---:|"]
-    for level, entry in summary.levels.items():
-        lines.append("| %s | %d | %d | %d | %.1f |" % (level, entry["attempts"], entry["wins"],
-                                                       entry["fails"], entry["avg_attempt_s"]))
+    for level, entry in analysis.summary.levels.items():
+        lines.append("| %s | %d | %d | %d | %.1f |" % (
+            names.get(level, level), entry["attempts"], entry["wins"], entry["fails"],
+            entry["avg_attempt_s"]))
     return lines
 
 
@@ -94,39 +119,42 @@ def _attempts_section(analysis: Analysis) -> List[str]:
     lines = ["## Attempts", "", "| # | Video | Level | Try | Start | End | Play (s) | Result | "
              "Difficulty | Timer | Boosters | Confidence |",
              "|---:|---|---:|---:|---|---|---:|---|---|---|---|---|"]
+    money = _printer(analysis)
     for attempt in analysis.timeline.attempts:
         timer = ""
         if attempt.timer_start is not None:
-            timer = "%s -> %s" % (_money(attempt.timer_start), _money(attempt.timer_end))
+            timer = "%s -> %s" % (money(attempt.timer_start), money(attempt.timer_end))
         boosters = ", ".join(sorted({use.name for use in attempt.boosters_used}))
         result = attempt.result + (" (%s)" % attempt.end_reason if attempt.end_reason else "")
         lines.append("| %d | %s | %s | %d | %s | %s | %.1f | %s | %s | %s | %s | %s |" % (
-            attempt.index, attempt.start.video, attempt.level, attempt.try_number,
-            timecode(attempt.start.ms), timecode(attempt.end.ms), attempt.play_ms / 1000.0,
+            attempt.index, attempt.start.video, attempt.name(),
+            attempt.try_number, timecode(attempt.start.ms), timecode(attempt.end.ms),
+            attempt.play_ms / 1000.0,
             result, attempt.difficulty, timer, boosters, attempt.confidence))
     return lines
 
 
-def _balance_check(totals: CurrencyTotals) -> str:
+def _balance_check(totals: CurrencyTotals, money: Callable[[object], str]) -> str:
     """Start + earned - spent - resets (+ changes between files) against the end balance."""
     if totals.start_balance is None or totals.end_balance is None:
         return "no start or end balance was read"
-    expected = (totals.start_balance + totals.earned - totals.spent - totals.reset
+    expected = (totals.start_balance + (totals.earned or 0) - (totals.spent or 0) - totals.reset
                 + totals.between_recordings)
     verdict = "matches" if abs(expected - totals.end_balance) < 1e-6 else \
-        "does not match: %s unaccounted (changes the counter was not seen making)" % _money(
-            totals.end_balance - expected)
+        "does not match: %s unaccounted (%s)" % (
+            money(totals.end_balance - expected), "changes the counter was not seen making"
+            if totals.unexplained is None else "no money entry says why")
     return "%s + %s - %s%s%s = %s; the end balance %s %s" % (
-        _money(totals.start_balance), _money(totals.earned), _money(totals.spent),
-        " - %s reset" % _money(totals.reset) if totals.reset else "",
-        " + %s between files" % _money(totals.between_recordings)
+        money(totals.start_balance), money(totals.earned or 0), money(totals.spent or 0),
+        " - %s reset" % money(totals.reset) if totals.reset else "",
+        " + %s between files" % money(totals.between_recordings)
         if totals.between_recordings else "",
-        _money(expected), _money(totals.end_balance), verdict)
+        money(expected), money(totals.end_balance), verdict)
 
 
 def _source_lines(totals: CurrencyTotals) -> List[str]:
     """What the reward popups explain; only when the rules have "reward" popups."""
-    if totals.earned_by_source is None:
+    if totals.earned_by_source is None or totals.earned is None:
         return []
     named = ", ".join("%s: %s" % (source, _money(amount))
                       for source, amount in totals.earned_by_source.items())
@@ -134,38 +162,77 @@ def _source_lines(totals: CurrencyTotals) -> List[str]:
     return ["- Earned by source named on a popup: %s; no source named: %s" % (named, _money(rest))]
 
 
+def _answered_source_lines(totals: CurrencyTotals) -> List[str]:
+    """What paid the currency, and what it paid for, as the answers name it."""
+    lines = ["- Earned through: " + ", ".join(
+        "%s: %s" % item for item in sorted((label, exact_amount(paid)) for label, paid
+                                           in totals.earned_by_label.items()))] \
+        if totals.earned_by_label else []
+    for title, total, by_source in (
+            ("Earned by source", totals.earned, totals.earned_by_source),
+            ("Spent, and what for", totals.spent, totals.spent_by_source)):
+        if not by_source or total is None:
+            continue
+        largest = sorted(by_source.items(), key=lambda item: -item[1])
+        parts = ["%s: %s" % (source, exact_amount(paid)) for source, paid in largest[:MOST_SOURCES]]
+        if len(largest) > MOST_SOURCES:
+            parts.append("%d more (all in the Summary sheet): %s" % (
+                len(largest) - MOST_SOURCES,
+                exact_amount(sum(paid for _, paid in largest[MOST_SOURCES:]))))
+        rest = round(total - sum(by_source.values()), 9)
+        if rest:
+            parts.append("no source named: %s" % exact_amount(rest))
+        lines.append("- %s: %s" % (title, "; ".join(parts)))
+    return lines
+
+
+def _balance_line(totals: CurrencyTotals, analysis: Analysis) -> str:
+    money = _printer(analysis)
+    line = "- Balance: %s at the start, %s at the end" % (money(totals.start_balance),
+                                                          money(totals.end_balance))
+    readings = analysis.readings.get(totals.counter) if analysis.answered else None
+    if readings:
+        # A counter can show for the first time long after the recording began.
+        line += " (first seen at %s %s, last at %s %s)" % tuple(
+            part for reading in (readings[0], readings[-1])
+            for part in (reading.frame.video, timecode(reading.frame.ms)))
+    return line
+
+
 def _summary_values(summary: Summary) -> Dict[str, object]:
-    """summary.json; "earned_by_source" is written only for counters with "reward" popups."""
+    """summary.json; keys that only some games or ways of working have are left out when empty."""
     values = dataclasses.asdict(summary)
-    for totals in values["economy"]:
-        if totals["earned_by_source"] is None:
-            del totals["earned_by_source"]
-    if values["cycles"] is None:
-        del values["cycles"]
+    for part, keys in [(totals, ("earned_by_source", "spent_by_source", "unexplained", "remarks"))
+                       for totals in values["economy"]] + [(values, ("cycles", "ads_by_kind"))]:
+        for key in keys:
+            if part[key] is None:
+                del part[key]
     return values
 
 
-def _currency_lines(totals: CurrencyTotals) -> List[str]:
-    by_level = ", ".join("level %s: %s" % (level, _money(amount))
+def _currency_lines(totals: CurrencyTotals, analysis: Analysis) -> List[str]:
+    money = _printer(analysis)
+    sources = _answered_source_lines(totals) if analysis.answered else _source_lines(totals)
+    by_level = ", ".join("level %s: %s" % (level, money(amount))
                          for level, amount in totals.earned_by_level.items()) or "-"
-    spent = ", ".join("%s: %s" % (label, _money(amount))
+    spent = ", ".join("%s: %s" % (label, money(amount))
                       for label, amount in sorted(totals.spent_by_label.items())) or "-"
     return [
         "### %s" % totals.counter, "",
-        "- Balance: %s at the start, %s at the end" % (_money(totals.start_balance),
-                                                       _money(totals.end_balance)),
+        _balance_line(totals, analysis),
         "- Earned: %s; spent: %s%s%s" % (
-            _money(totals.earned), _money(totals.spent),
-            "; taken by resets: %s" % _money(totals.reset) if totals.reset else "",
-            "; changed between recording files: %s" % _money(totals.between_recordings)
+            money(totals.earned), money(totals.spent),
+            "; taken by resets: %s" % money(totals.reset) if totals.reset else "",
+            "; changed between recording files: %s" % money(totals.between_recordings)
             if totals.between_recordings else ""),
-        "- Check: %s" % _balance_check(totals),
-        "- Earned per level: %s" % by_level] + _source_lines(totals) + [
+        "- Check: %s" % _balance_check(totals, money)] + [
+        "- Not certain: %s" % remark for remark in totals.remarks or []] + [
+        "- Earned per level: %s" % by_level] + sources + [
         "- Spent on: %s" % spent,
-        "- Typical spend per failed attempt: %s" % _money(totals.spend_per_fail),
-        "- Typical price of a continue: %s" % _money(totals.typical_continue_price),
-        "- Per minute of play: earned %s, spent %s" % (_money(totals.earned_per_play_minute),
-                                                       _money(totals.spent_per_play_minute)),
+        "- Typical spend per failed attempt: %s" % money(totals.spend_per_fail),
+        "- Typical price of a continue: %s" % money(totals.typical_continue_price),
+        "- Per minute of play: earned %s, spent %s" % (money(totals.earned_per_play_minute),
+                                                       money(totals.spent_per_play_minute)),
         "",
     ]
 
@@ -173,20 +240,24 @@ def _currency_lines(totals: CurrencyTotals) -> List[str]:
 def _economy_section(analysis: Analysis) -> List[str]:
     lines = ["## Economy", ""]
     if not analysis.summary.economy:
-        return lines + ["No currency counter is declared in the rules.", ""]
+        return lines + ["No currency is listed in the answers." if analysis.answered else
+                        "No currency counter is declared in the rules.", ""]
     for totals in analysis.summary.economy:
-        lines += _currency_lines(totals)
+        lines += _currency_lines(totals, analysis)
     lines += ["| Time | Counter | Change | Balance | Screen | Level | Label | Confidence |",
               "|---|---|---:|---:|---|---:|---|---|"]
+    money = _printer(analysis)
     for event in analysis.events:
-        lines.append("| %s %s | %s | %+g | %s | %s | %s | %s | %s |" % (
-            event.frame.video, timecode(event.frame.ms), event.counter, event.delta,
-            _money(event.after), event.screen, event.level if event.level is not None else "",
+        change = exact_amount(event.delta, sign=True) if analysis.answered else "%+g" % event.delta
+        lines.append("| %s %s | %s | %s | %s | %s | %s | %s | %s |" % (
+            event.frame.video, timecode(event.frame.ms), event.counter, change,
+            money(event.after), event.screen,
+            level_text(event.level, event.game) if event.level is not None else "",
             event.label, event.confidence))
     return lines
 
 
-def _cycles_section(cycles: Sequence[Cycle]) -> List[str]:
+def _cycles_section(cycles: Sequence[Cycle], money: Callable[[object], str]) -> List[str]:
     """The stretches between the resets of a currency, for games without levels."""
     names = sorted({name for cycle in cycles for name in cycle.earned})
     lines = ["## Cycles", "",
@@ -201,8 +272,8 @@ def _cycles_section(cycles: Sequence[Cycle]) -> List[str]:
                      % (cycle.counter, cycle.number, cycle.start.video, timecode(cycle.start.ms),
                         cycle.end.video, timecode(cycle.end.ms), cycle.recorded_seconds,
                         cycle.play_seconds, cycle.ad_seconds, cycle.ads_watched,
-                        _money(cycle.start_balance), _money(cycle.end_balance),
-                        "".join("%s | " % _money(cycle.earned.get(name)) for name in names),
+                        money(cycle.start_balance), money(cycle.end_balance),
+                        "".join("%s | " % money(cycle.earned.get(name)) for name in names),
                         cycle.ended_by, cycle.cut_by_recording))
     return lines
 
@@ -220,9 +291,9 @@ def markdown(analysis: Analysis, coverage_report: Sequence[str]) -> str:
     if summary.win_rate is not None:
         lines.append("Win rate over decided attempts: %.0f%%" % (summary.win_rate * 100))
     lines += ["Analysis id: %s (GameDecon %s)" % (summary.analysis_id, summary.gamedecon), ""]
-    lines += _time_section(summary) + [""] + _levels_section(summary) + [""]
+    lines += _time_section(analysis) + [""] + _levels_section(analysis) + [""]
     if summary.cycles is not None:
-        lines += _cycles_section(summary.cycles) + [""]
+        lines += _cycles_section(summary.cycles, _printer(analysis)) + [""]
     lines += _attempts_section(analysis) + [""] + _economy_section(analysis) + [""]
     lines += ["## Coverage", "", "```"] + list(coverage_report) + ["```", ""]
     return "\n".join(lines)
@@ -238,7 +309,8 @@ def clips_page(analysis: Analysis) -> str:
         link = '<a href="%s">%s</a>' % (html.escape(attempt.clip), html.escape(attempt.clip)) \
             if attempt.clip else "no clip"
         rows.append("<tr><td>%d</td><td>%s</td><td>%d</td><td>%s</td><td>%s %s</td><td>%s</td></tr>"
-                    % (attempt.index, attempt.level, attempt.try_number, html.escape(attempt.result),
+                    % (attempt.index, html.escape(attempt.name()),
+                       attempt.try_number, html.escape(attempt.result),
                        attempt.start.video, timecode(attempt.start.ms), link))
     return ("<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\"><title>GameDecon clips</title>"
             "<style>body{font-family:-apple-system,sans-serif;margin:2em}td,th{padding:4px 12px;"

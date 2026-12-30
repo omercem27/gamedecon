@@ -175,11 +175,11 @@ def _attempt_items(timeline: Timeline) -> List[CoverageItem]:
 
 
 def _stats(scan: ScanData, timeline: Timeline, readings: Dict[str, List[CounterReading]],
-           events: Sequence[CounterEvent], items: Sequence[CoverageItem], rules: Rules
+           events: Sequence[CounterEvent], items: Sequence[CoverageItem], unmatched_screen: str
            ) -> Dict[str, float]:
     frames = scan.frames
     total_ms = sum(frame.duration_ms for frame in frames) or 1
-    unmatched = [frame for frame in frames if frame.screen == rules.default]
+    unmatched = [frame for frame in frames if frame.screen == unmatched_screen]
     unmatched_ms = sum(frame.duration_ms for frame in unmatched)
     kinds = Counter(item.kind for item in items)
     problem_audits = sum(1 for item in items
@@ -206,14 +206,26 @@ def _stats(scan: ScanData, timeline: Timeline, readings: Dict[str, List[CounterR
     return {key: values[key] for key in COVERAGE_STATS}
 
 
+def reading_items(scan: ScanData) -> List[CoverageItem]:
+    """What went wrong while the text was read: unread parts, broken frames, gaps."""
+    return _scan_items(scan) + _frame_items(scan.frames) + _gap_items(scan.frames, scan)
+
+
+def coverage_of(scan: ScanData, timeline: Timeline, readings: Dict[str, List[CounterReading]],
+                events: Sequence[CounterEvent], items: Sequence[CoverageItem],
+                unmatched_screen: str) -> Coverage:
+    """The items in the order of the session, with the fixed statistics."""
+    ordered = sorted(items, key=lambda item: (item.frame.session_ms if item.frame else -1,
+                                              SEVERITY_ORDER.get(item.severity, 3)))
+    return Coverage(stats=_stats(scan, timeline, readings, events, ordered, unmatched_screen),
+                    items=ordered)
+
+
 def build_coverage(scan: ScanData, timeline: Timeline, readings: Dict[str, List[CounterReading]],
                    events: Sequence[CounterEvent], extra_items: Sequence[CoverageItem],
                    rules: Rules) -> Coverage:
     """Collect every coverage item of the run and the fixed statistics."""
-    items: List[CoverageItem] = []
-    items += _scan_items(scan)
-    items += _frame_items(scan.frames)
-    items += _gap_items(scan.frames, scan)
+    items = reading_items(scan)
     items += _unmatched_items(scan.frames, rules)
     items += list(timeline.items)
     items += _attempt_items(timeline)
@@ -222,9 +234,7 @@ def build_coverage(scan: ScanData, timeline: Timeline, readings: Dict[str, List[
     items += list(extra_items)
     for warning in rules.warnings:
         items.append(CoverageItem(kind="rules_warning", severity="info", detail=warning))
-    items.sort(key=lambda item: (item.frame.session_ms if item.frame else -1,
-                                 SEVERITY_ORDER.get(item.severity, 3)))
-    return Coverage(stats=_stats(scan, timeline, readings, events, items, rules), items=items)
+    return coverage_of(scan, timeline, readings, events, items, rules.default)
 
 
 def _where(item: CoverageItem) -> str:
@@ -237,9 +247,11 @@ def coverage_lines(coverage: Coverage, max_items: Optional[int] = None) -> List[
     """The coverage report in plain words: the five headline numbers, then every item.
 
     `max_items` limits the list in the terminal; report.md and the workbook show all items.
+    Of a workbook made from answers only what is open or not sure is listed. Its notes and
+    settled questions, often a hundred, are counted here and stand in the Coverage sheet.
     """
     stats = coverage.stats
-    lines = [
+    lines = list(coverage.headline) or [
         "Coverage report (what GameDecon could not read or had to assume):",
         "  Time that matched no screen: %.1f%% (%d of %d frames)" % (
             100 * stats["share_unmatched"], stats["frames_unmatched"], stats["frames_total"]),
@@ -249,8 +261,13 @@ def coverage_lines(coverage: Coverage, max_items: Optional[int] = None) -> List[
         "  Counter values that could not be read: %d" % stats["counter_values_unreadable"],
         "  Frames that failed to decode or read: %d" % stats["frames_failed"],
     ]
-    shown = [item for item in coverage.items if item.severity != "info"] + \
-        [item for item in coverage.items if item.severity == "info"]
+    infos = [item for item in coverage.items if item.severity == "info"]
+    shown = [item for item in coverage.items if item.severity != "info"]
+    if not coverage.headline:
+        shown += infos
+    elif infos:
+        lines.append("  Notes and settled questions: %d (in the Coverage sheet and coverage.csv)"
+                     % len(infos))
     if max_items is not None and len(shown) > max_items:
         hidden = len(shown) - max_items
         shown = shown[:max_items]

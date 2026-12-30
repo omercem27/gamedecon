@@ -1,6 +1,6 @@
 ---
 name: gamedecon-rules
-description: Analyse a game screen recording with GameDecon - write the rules file for the game, run the analysis, and write a session report. Use when the owner gives a recording (any game, including games without levels such as rewarded apps) and asks to analyse it, set up a new game, or write or fix rules.
+description: The older way of GameDecon, with a rules file per game that the code interprets. Use ONLY when the owner explicitly asks for the rules way - a rules file (rules.json), or the commands run, assess or analyze - or to continue an analysis that was made with one. For every other request to analyse a recording use the skill "gamedecon".
 ---
 
 # Analysing a recording with GameDecon

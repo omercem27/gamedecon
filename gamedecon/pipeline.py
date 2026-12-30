@@ -18,6 +18,7 @@ import time
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 from . import __version__
+from .answers import ANSWERS_NAME
 from .audio import confirm_results
 from .classify import classify_frames
 from .counters import read_counters
@@ -25,12 +26,16 @@ from .coverage import build_coverage, coverage_lines
 from .cycles import reset_cycles
 from .data import load_scan, timecode
 from .economy import build_events, currency_totals
-from .features import add_price_uses, board_requests, build_rows, fill_attempts, play_frames
+from .features import (add_price_uses, board_requests, build_rows, file_safe, fill_attempts,
+                       play_frames)
+from .look import BOARDS_CHECKED_NAME, LOOKED_NAME
 from .media import ClipRequest, audio, clips, grab
-from .model import (Analysis, Attempt, BoardLayout, CoverageItem, FrameRef, ScanData, Timeline)
+from .model import (Analysis, Attempt, BoardLayout, Box, Coverage, CoverageItem, FrameRef,
+                    ScanData, Timeline)
 from .report import write_reports
 from .rules import Rules, box_contains, load_rules, parse_rules
 from .sheets import sheet_frames, write_contact_sheets
+from .stretch import command
 from .summary import build_summary
 from .timeline import build_timeline
 from .tools import ScanSettings, ToolError, scan_videos
@@ -49,7 +54,7 @@ DEFAULT_CLIP_SECONDS = 60         # "short" clips: a longer attempt keeps its st
 CLIP_SPACE_MARGIN = 2 * 1024 ** 3  # clips are skipped unless this much disk stays free
 TERMINAL_COVERAGE_ITEMS = 25      # the terminal shows this many items; the files show all
 OUTPUT_FILES = ("summary.json", "report.md", "deconstruction.xlsx", "clips.html")
-RUN_FOLDERS = ("scan-parts", "audio", "frames", "boards", "icons", "clips", "sheets")
+RUN_FOLDERS = ("scan-parts", "audio", "frames", "boards", "icons", "clips", "sheets", "look")
 
 
 class PipelineError(Exception):
@@ -101,7 +106,8 @@ def clear_run(out_dir: str) -> None:
     """Remove everything an earlier run wrote into the folder (--fresh)."""
     for name in RUN_FOLDERS:
         shutil.rmtree(os.path.join(out_dir, name), ignore_errors=True)
-    for name in ("ocr.jsonl", MANIFEST, EVIDENCE_LEDGER, REGIONS_FILE, ZOOM_FILE) + OUTPUT_FILES:
+    for name in ("ocr.jsonl", MANIFEST, EVIDENCE_LEDGER, REGIONS_FILE, ZOOM_FILE, LOOKED_NAME,
+                 BOARDS_CHECKED_NAME) + OUTPUT_FILES:
         path = os.path.join(out_dir, name)
         if os.path.exists(path):
             os.remove(path)
@@ -215,6 +221,33 @@ def run(options: RunOptions, say: Say = print) -> Optional[Analysis]:
     warnings: List[str] = []
     if options.regions:
         warnings = plan_regions(rules, options.out_dir, options.settings, say)
+    _read_text_and_sound(options, rules, warnings, say)
+    if not options.rules_path:
+        say("The text of the recording is read. Next, write the rules: python3 -m gamedecon agent "
+            "--out %s (or python3 -m gamedecon discover --out %s to start by hand)."
+            % (options.out_dir, options.out_dir))
+        return None
+    return analyze(options.out_dir, options.rules_path, options.author, say=say,
+                   clips=options.clips, clip_seconds=options.clip_seconds)
+
+
+def read_recordings(options: RunOptions, say: Say = print) -> None:
+    """`gamedecon read`: the text and sound of the recordings (resumable), for an agent that
+    looks and answers itself."""
+    _read_text_and_sound(options, parse_rules({}), [], say)
+    say("The recordings are read. Next:\n"
+        "  1. Look at them: %s\n"
+        "  2. Read what changes on screen: %s\n"
+        "  3. Write what you found into %s (every key: docs/ANSWERS.md)\n"
+        "  4. Have your answers checked: %s"
+        % (command("look", options.out_dir), command("text", options.out_dir),
+           os.path.join(os.path.dirname(os.path.abspath(options.out_dir)), ANSWERS_NAME),
+           command("check", options.out_dir)))
+
+
+def _read_text_and_sound(options: RunOptions, rules: Rules, warnings: List[str], say: Say) -> None:
+    """The slow part that every way of working begins with: manifest, text, loudness."""
+    os.makedirs(options.out_dir, exist_ok=True)
     manifest = {"gamedecon": __version__, "videos": _video_entries(options.videos),
                 "settings": dataclasses.asdict(options.settings), "warnings": warnings}
     check_manifest(options.out_dir, manifest, options.fresh, say)
@@ -227,13 +260,6 @@ def run(options: RunOptions, say: Say = print) -> Optional[Analysis]:
         _update_manifest(options.out_dir, scan_seconds=round(time.time() - started, 1))
     _update_manifest(options.out_dir, scan="complete")
     read_loudness(videos, options.out_dir, rules, say)
-    if not options.rules_path:
-        say("The text of the recording is read. Next, write the rules: python3 -m gamedecon agent "
-            "--out %s (or python3 -m gamedecon discover --out %s to start by hand)."
-            % (options.out_dir, options.out_dir))
-        return None
-    return analyze(options.out_dir, options.rules_path, options.author, say=say,
-                   clips=options.clips, clip_seconds=options.clip_seconds)
 
 
 def read_loudness(videos: Sequence[Tuple[str, str]], out_dir: str, rules: Rules, say: Say) -> None:
@@ -292,12 +318,11 @@ def _imaging_problem() -> str:
     return ""
 
 
-class _Analyzer:
-    """One analysis: holds the shared state of the steps and the extra coverage items."""
+class EvidenceMaker:
+    """Frames, icons and clips of one analysis, and the coverage items its steps leave."""
 
-    def __init__(self, out_dir: str, rules: Rules, scan: ScanData, say: Say) -> None:
+    def __init__(self, out_dir: str, scan: ScanData, say: Say) -> None:
         self.out_dir = out_dir
-        self.rules = rules
         self.scan = scan
         self.say = say
         self.items: List[CoverageItem] = []
@@ -348,6 +373,138 @@ class _Analyzer:
                 if os.path.exists(os.path.join(self.out_dir, relative)):
                     paths[video + "/" + ref.file] = os.path.join(self.out_dir, relative)
         return paths
+
+    # Icons.
+
+    def cut_icon(self, name: str, ref: FrameRef, box: Box) -> str:
+        """Cut icons/<name>.png out of a frame. Returns its path in the output folder, or ""."""
+        paths = self.grab_frames([ref], "icons", fmt="png", box=box, suffix="_" + name)
+        source = paths.get(ref.video + "/" + ref.file)
+        if source is None:
+            return ""
+        relative = os.path.join("icons", name + ".png")
+        self.evidence.want(relative, "icon from %s" % ref.file)
+        shutil.copyfile(source, os.path.join(self.out_dir, relative))
+        return relative
+
+    # Clips.
+
+    def plan_clips(self, timeline: Timeline, mode: str, max_ms: int
+                   ) -> List[Tuple[Attempt, ClipRequest]]:
+        """One clip per attempt, from a second before play to two seconds after the result.
+
+        "short" (the default) keeps a long attempt's first and last `max_ms / 2`; "full" keeps
+        all of it; "none" cuts no clips. Clips are skipped, with a coverage item, when they
+        would leave less than `CLIP_SPACE_MARGIN` of free disk."""
+        if mode == "none":
+            return []
+        videos = {video.name: video for video in self.scan.videos}
+        requests = []
+        for attempt in timeline.attempts:
+            segments = self.clip_segments(attempt, videos)
+            if mode == "short":
+                segments = shorten_segments(segments, max_ms)
+            if not segments:
+                continue
+            name = "attempt_%03d_level_%03d_try_%d.mp4" % (attempt.index, attempt.level,
+                                                          attempt.try_number) \
+                if isinstance(attempt.level, int) else "attempt_%03d.mp4" % attempt.index
+            relative = "clips/" + name
+            self.evidence.want(relative, repr(segments))
+            requests.append((attempt, ClipRequest(os.path.join(self.out_dir, relative), segments)))
+            attempt.clip = relative
+        needed = sum(self.clip_bytes(request) for _, request in requests
+                     if not os.path.exists(request.output))
+        free = shutil.disk_usage(self.out_dir).free
+        if requests and needed + CLIP_SPACE_MARGIN > free:
+            for attempt, _ in requests:
+                attempt.clip = ""
+            self.items.append(CoverageItem(
+                kind="clips_skipped", severity="warning",
+                detail="The clips were not cut: they need about %.1f GB and %.1f GB of disk is "
+                       "free. Free some space, or use --clips short --clip-seconds 30, or "
+                       "--clips none." % (needed / 1024.0 ** 3, free / 1024.0 ** 3)))
+            return []
+        return requests
+
+    def clip_bytes(self, request: ClipRequest) -> int:
+        """About how large a clip will be: the bytes per second of its recordings."""
+        total = 0.0
+        durations = {self.video_paths[video.name]: video.duration_ms
+                     for video in self.scan.videos if video.name in self.video_paths}
+        for path, start, end in request.segments:
+            duration = durations.get(path) or 0
+            if duration and os.path.exists(path):
+                total += os.path.getsize(path) * (end - start) / float(duration)
+        return int(total)
+
+    def cut_clips(self, requests: Sequence[Tuple[Attempt, ClipRequest]]) -> bool:
+        """Cut the planned clips; True when any failed (its link is then removed)."""
+        failed = False
+        for (attempt, _), result in zip(requests, clips([request for _, request in requests])):
+            if not result.ok:
+                failed = True
+                attempt.clip = ""
+                self.items.append(CoverageItem(kind="clip_failed", severity="warning",
+                                               detail="The clip of attempt %d could not be cut: %s"
+                                                      % (attempt.index, result.problem),
+                                               frame=attempt.start, attempt_index=attempt.index))
+        return failed
+
+    def clip_segments(self, attempt: Attempt, videos: Dict[str, object]
+                      ) -> List[Tuple[str, int, int]]:
+        last = attempt.result_end or attempt.end
+        first_video, last_video = attempt.start.video, last.video
+        if first_video not in self.video_paths or last_video not in self.video_paths:
+            return []
+        if attempt.shown:
+            return self.shown_segments(attempt, last)
+        start = max(0, attempt.start.ms - CLIP_LEAD_MS)
+        if first_video == last_video:
+            end = min(getattr(videos[last_video], "duration_ms"), last.ms + CLIP_TAIL_MS)
+            return [(self.video_paths[first_video], start, end)]
+        first_end = getattr(videos[first_video], "duration_ms")
+        second_end = min(getattr(videos[last_video], "duration_ms"), last.ms + CLIP_TAIL_MS)
+        return [(self.video_paths[first_video], start, first_end),
+                (self.video_paths[last_video], 0, second_end)]
+
+    def shown_segments(self, attempt: Attempt, last: FrameRef) -> List[Tuple[str, int, int]]:
+        """`attempt.shown` as segments of the recordings, with the same lead and tail."""
+        last_video = next(video for video in self.scan.videos if video.name == last.video)
+        spans = [list(part) for part in attempt.shown]
+        spans[0][0] -= min(CLIP_LEAD_MS, attempt.start.ms)
+        spans[-1][1] = min(spans[-1][1] + CLIP_TAIL_MS,
+                           last_video.offset_ms + last_video.duration_ms)
+        return [(self.video_paths[video.name], max(0, start - video.offset_ms),
+                 min(video.duration_ms, end - video.offset_ms))
+                for video in self.scan.videos if video.name in self.video_paths
+                for start, end in spans
+                if start < video.offset_ms + video.duration_ms and end > video.offset_ms]
+
+    # Evidence frames.
+
+    def export_frames(self, analysis: Analysis) -> Dict[str, str]:
+        """The frames named by output rows, and those of the contact sheets."""
+        refs: List[FrameRef] = []
+        for attempt in analysis.timeline.attempts:
+            refs += [ref for ref in (attempt.start, attempt.end, attempt.result_frame) if ref]
+            refs += [frame.ref() for frame in sheet_frames(attempt, analysis.frames)]
+        for event in analysis.events:
+            refs += [ref for ref in (event.frame, event.settled, event.previous) if ref]
+        for item in analysis.coverage.items:
+            if item.frame is not None:
+                refs.append(item.frame)
+        for correction in analysis.timeline.corrections:
+            refs.append(correction.start)
+        return self.grab_frames(refs, "frames")
+
+
+class _Analyzer(EvidenceMaker):
+    """One analysis with a rules file: the evidence, plus the boards and icons of the rules."""
+
+    def __init__(self, out_dir: str, rules: Rules, scan: ScanData, say: Say) -> None:
+        super().__init__(out_dir, scan, say)
+        self.rules = rules
 
     # Boards.
 
@@ -437,7 +594,7 @@ class _Analyzer:
         os.makedirs(os.path.join(self.out_dir, "icons"), exist_ok=True)
         for blocker in self.rules.blockers:
             if blocker.icon_path and os.path.exists(blocker.icon_path):
-                relative = os.path.join("icons", "blocker_%s.png" % _file_safe(blocker.name))
+                relative = os.path.join("icons", "blocker_%s.png" % file_safe(blocker.name))
                 self.evidence.want(relative, "copy of %s" % blocker.icon_path)
                 shutil.copyfile(blocker.icon_path, os.path.join(self.out_dir, relative))
         frames = getattr(facts, "booster_icon_frames")
@@ -445,110 +602,7 @@ class _Analyzer:
             ref = frames.get(booster.name)
             if ref is None or booster.icon_box is None:
                 continue
-            suffix = "_booster_%s" % _file_safe(booster.name)
-            paths = self.grab_frames([ref], "icons", fmt="png", box=booster.icon_box,
-                                     suffix=suffix)
-            source = paths.get(ref.video + "/" + ref.file)
-            if source is not None:
-                relative = os.path.join("icons", "booster_%s.png" % _file_safe(booster.name))
-                self.evidence.want(relative, "booster icon from %s" % ref.file)
-                shutil.copyfile(source, os.path.join(self.out_dir, relative))
-
-    # Clips.
-
-    def plan_clips(self, timeline: Timeline, mode: str, max_ms: int
-                   ) -> List[Tuple[Attempt, ClipRequest]]:
-        """One clip per attempt, from a second before play to two seconds after the result.
-
-        "short" (the default) keeps a long attempt's first and last `max_ms / 2`; "full" keeps
-        all of it; "none" cuts no clips. Clips are skipped, with a coverage item, when they
-        would leave less than `CLIP_SPACE_MARGIN` of free disk."""
-        if mode == "none":
-            return []
-        videos = {video.name: video for video in self.scan.videos}
-        requests = []
-        for attempt in timeline.attempts:
-            segments = self.clip_segments(attempt, videos)
-            if mode == "short":
-                segments = shorten_segments(segments, max_ms)
-            if not segments:
-                continue
-            name = "attempt_%03d_level_%03d_try_%d.mp4" % (attempt.index, attempt.level,
-                                                          attempt.try_number) \
-                if attempt.level is not None else "attempt_%03d.mp4" % attempt.index
-            relative = "clips/" + name
-            self.evidence.want(relative, repr(segments))
-            requests.append((attempt, ClipRequest(os.path.join(self.out_dir, relative), segments)))
-            attempt.clip = relative
-        needed = sum(self.clip_bytes(request) for _, request in requests
-                     if not os.path.exists(request.output))
-        free = shutil.disk_usage(self.out_dir).free
-        if requests and needed + CLIP_SPACE_MARGIN > free:
-            for attempt, _ in requests:
-                attempt.clip = ""
-            self.items.append(CoverageItem(
-                kind="clips_skipped", severity="warning",
-                detail="The clips were not cut: they need about %.1f GB and %.1f GB of disk is "
-                       "free. Free some space, or use --clips short --clip-seconds 30, or "
-                       "--clips none." % (needed / 1024.0 ** 3, free / 1024.0 ** 3)))
-            return []
-        return requests
-
-    def clip_bytes(self, request: ClipRequest) -> int:
-        """About how large a clip will be: the bytes per second of its recordings."""
-        total = 0.0
-        durations = {self.video_paths[video.name]: video.duration_ms
-                     for video in self.scan.videos if video.name in self.video_paths}
-        for path, start, end in request.segments:
-            duration = durations.get(path) or 0
-            if duration and os.path.exists(path):
-                total += os.path.getsize(path) * (end - start) / float(duration)
-        return int(total)
-
-    def cut_clips(self, requests: Sequence[Tuple[Attempt, ClipRequest]]) -> bool:
-        """Cut the planned clips; True when any failed (its link is then removed)."""
-        failed = False
-        for (attempt, _), result in zip(requests, clips([request for _, request in requests])):
-            if not result.ok:
-                failed = True
-                attempt.clip = ""
-                self.items.append(CoverageItem(kind="clip_failed", severity="warning",
-                                               detail="The clip of attempt %d could not be cut: %s"
-                                                      % (attempt.index, result.problem),
-                                               frame=attempt.start, attempt_index=attempt.index))
-        return failed
-
-    def clip_segments(self, attempt: Attempt, videos: Dict[str, object]
-                      ) -> List[Tuple[str, int, int]]:
-        last = attempt.result_end or attempt.end
-        first_video, last_video = attempt.start.video, last.video
-        if first_video not in self.video_paths or last_video not in self.video_paths:
-            return []
-        start = max(0, attempt.start.ms - CLIP_LEAD_MS)
-        if first_video == last_video:
-            end = min(getattr(videos[last_video], "duration_ms"), last.ms + CLIP_TAIL_MS)
-            return [(self.video_paths[first_video], start, end)]
-        first_end = getattr(videos[first_video], "duration_ms")
-        second_end = min(getattr(videos[last_video], "duration_ms"), last.ms + CLIP_TAIL_MS)
-        return [(self.video_paths[first_video], start, first_end),
-                (self.video_paths[last_video], 0, second_end)]
-
-    # Evidence frames.
-
-    def export_frames(self, analysis: Analysis) -> Dict[str, str]:
-        """The frames named by output rows, and those of the contact sheets."""
-        refs: List[FrameRef] = []
-        for attempt in analysis.timeline.attempts:
-            refs += [ref for ref in (attempt.start, attempt.end, attempt.result_frame) if ref]
-            refs += [frame.ref() for frame in sheet_frames(attempt, analysis.frames)]
-        for event in analysis.events:
-            refs += [ref for ref in (event.frame, event.settled, event.previous) if ref]
-        for item in analysis.coverage.items:
-            if item.frame is not None:
-                refs.append(item.frame)
-        for correction in analysis.timeline.corrections:
-            refs.append(correction.start)
-        return self.grab_frames(refs, "frames")
+            self.cut_icon("booster_%s" % file_safe(booster.name), ref, booster.icon_box)
 
 
 def shorten_segments(segments: Sequence[Tuple[str, int, int]], max_ms: int
@@ -574,11 +628,6 @@ def _take(segments: Sequence[Tuple[str, int, int]], wanted: int) -> List[Tuple[s
         kept.append((path, start, start + length))
         wanted -= length
     return kept
-
-
-def _file_safe(name: str) -> str:
-    return "".join(character if character.isascii() and character.isalnum() else "_"
-                   for character in name).lower()
 
 
 def analyze(out_dir: str, rules_path: str, author: str = "", ocr_path: str = "",
@@ -634,16 +683,31 @@ def analyze(out_dir: str, rules_path: str, author: str = "", ocr_path: str = "",
                         summary=summary, game=rules.game, author=author,
                         metrics_title=rules.level_metrics_title,
                         difficulties=rules.difficulty.names())
+    finish_outputs(worker, analysis, planned, packages,
+                   has_timer=any(rule.kind == "timer" for rule in rules.counters),
+                   has_board=rules.board is not None,
+                   cover=lambda: build_coverage(scan, timeline, readings, events, worker.items,
+                                                rules))
+    return analysis
+
+
+def finish_outputs(worker: EvidenceMaker, analysis: Analysis,
+                   planned: Sequence[Tuple[Attempt, ClipRequest]], packages: Dict[str, bool],
+                   has_timer: bool, has_board: bool, cover: Callable[[], Coverage]) -> None:
+    """Export the frames, write every result, and cut the clips last. `cover` builds the
+    coverage report again when clips could not be cut."""
+    out_dir = worker.out_dir
     frame_files = worker.export_frames(analysis)
-    write_outputs(analysis, out_dir, rules, frame_files, packages, say)
+    write_outputs(analysis, out_dir, has_timer, has_board, frame_files, packages, worker.say)
     if planned and worker.cut_clips(planned):
         # Some clips could not be cut: write the results again without their links.
-        analysis.coverage = build_coverage(scan, timeline, readings, events, worker.items, rules)
-        write_outputs(analysis, out_dir, rules, frame_files, packages, say)
+        for row in analysis.levels:
+            row.clip = row.final_attempt.clip
+        analysis.coverage = cover()
+        write_outputs(analysis, out_dir, has_timer, has_board, frame_files, packages, worker.say)
     worker.evidence.finish()
-    _update_manifest(out_dir, analysis_id=summary.analysis_id, outputs="complete",
+    _update_manifest(out_dir, analysis_id=analysis.summary.analysis_id, outputs="complete",
                      analyzed_with=__version__)
-    return analysis
 
 
 def _audio_check(timeline: Timeline, loudness: Dict[str, str], rules: Rules,
@@ -659,7 +723,7 @@ def _audio_check(timeline: Timeline, loudness: Dict[str, str], rules: Rules,
     return items + confirm_results(timeline.attempts, present, rules.audio)
 
 
-def check_packages(worker: _Analyzer) -> Dict[str, bool]:
+def check_packages(worker: EvidenceMaker) -> Dict[str, bool]:
     """Which optional packages are there; a missing one becomes a coverage item now, before
     the coverage report is built."""
     imaging = _imaging_problem()
@@ -674,8 +738,8 @@ def check_packages(worker: _Analyzer) -> Dict[str, bool]:
     return {"imaging": not imaging, "workbook": workbook}
 
 
-def write_outputs(analysis: Analysis, out_dir: str, rules: Rules, frame_files: Dict[str, str],
-                  packages: Dict[str, bool], say: Say) -> None:
+def write_outputs(analysis: Analysis, out_dir: str, has_timer: bool, has_board: bool,
+                  frame_files: Dict[str, str], packages: Dict[str, bool], say: Say) -> None:
     """CSVs, summary.json, report.md, clips.html, contact sheets and the workbook.
 
     The old summary, report and workbook are removed first, so an output that cannot be made
@@ -685,8 +749,6 @@ def write_outputs(analysis: Analysis, out_dir: str, rules: Rules, frame_files: D
         path = os.path.join(out_dir, name)
         if os.path.exists(path):
             os.remove(path)
-    has_timer = any(rule.kind == "timer" for rule in rules.counters)
-    has_board = rules.board is not None
     report_lines = coverage_lines(analysis.coverage)
     write_reports(analysis, out_dir, has_timer, has_board, report_lines)
     sheets = 0

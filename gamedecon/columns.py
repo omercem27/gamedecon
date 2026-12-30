@@ -9,6 +9,7 @@ be traced back to the exact frame it came from.
 A fact that was looked for but could not be determined is written as "unknown"; a fact that
 does not apply (no timer in this game, no sound) is left empty.
 """
+from collections import OrderedDict
 from typing import Dict, List, Optional, Sequence, Tuple
 
 from .data import timecode
@@ -102,12 +103,12 @@ def _boosters_text(attempt: Attempt) -> str:
 
 def _layout_values(layout: Optional[BoardLayout], has_board: bool) -> List[object]:
     """grid, color_count, colors, blocker_counts, object_count, empty_cells."""
-    if layout is None or not layout.rows:
+    if layout is None or layout.rows == 0:
         filler = UNKNOWN if has_board else ""
         return [filler] * 6
     colors = "; ".join("%s=%d" % item for item in sorted(layout.color_counts.items()))
     blockers = "; ".join("%s=%d" % item for item in sorted(layout.blocker_counts.items()))
-    return ["%dx%d" % (layout.cols, layout.rows), len(layout.color_counts), colors, blockers,
+    return [layout.size(), layout.color_count(), colors, blockers,
             layout.object_count, layout.empty_cells]
 
 
@@ -141,9 +142,39 @@ def attempt_row(attempt: Attempt, has_timer: bool, has_board: bool) -> List[obje
     ]
 
 
+def _answered_columns(attempts: Sequence[Attempt]) -> List[Tuple[str, List[object]]]:
+    """What answers.json says about a try and the columns above have no place for, as
+    (header, one value per attempt); only columns that hold a value."""
+    columns: List[Tuple[str, List[object]]] = [
+        ("shown_as", [a.label or None for a in attempts]),
+        ("moves_start", [_number(a.counters_start.get("moves")) for a in attempts]),
+        ("moves_left", [_number(a.counters_end.get("moves")) for a in attempts]),
+        ("missing_cells", [a.layout.missing_cells if a.layout else None for a in attempts])]
+    for name in OrderedDict.fromkeys(name for attempt in attempts for name in attempt.reward):
+        columns.append(("reward: " + name, [_number(a.reward.get(name)) for a in attempts]))
+    return [(header, values) for header, values in columns
+            if any(value is not None for value in values)]
+
+
+def with_games(table: Table, games: Sequence[str]) -> Table:
+    """The table with a "game" column before "level", when the recording holds several games."""
+    if not any(games):
+        return table
+    headers, rows = table
+    at = headers.index("level")
+    return (headers[:at] + ["game"] + headers[at:],
+            [row[:at] + [game or None] + row[at:] for row, game in zip(rows, games)])
+
+
 def attempts_table(analysis: Analysis, has_timer: bool, has_board: bool) -> Table:
-    rows = [attempt_row(attempt, has_timer, has_board) for attempt in analysis.timeline.attempts]
-    return list(ATTEMPT_HEADERS), rows
+    attempts = analysis.timeline.attempts
+    headers = list(ATTEMPT_HEADERS)
+    rows = [attempt_row(attempt, has_timer, has_board) for attempt in attempts]
+    if analysis.answered:
+        for header, values in _answered_columns(attempts):
+            headers.append(header)
+            rows = [row + [value] for row, value in zip(rows, values)]
+    return with_games((headers, rows), [attempt.game for attempt in attempts])
 
 
 # --- counters, economy --------------------------------------------------------------------
@@ -182,12 +213,14 @@ def economy_row(event: CounterEvent) -> List[object]:
 
 
 def economy_table(analysis: Analysis) -> Table:
+    headers = list(ECONOMY_HEADERS)
     rows = [economy_row(event) for event in analysis.events]
-    if all(totals.earned_by_source is None for totals in analysis.summary.economy):
-        return list(ECONOMY_HEADERS), rows
-    # Only when the rules have "reward" popups: what the popup named as the source.
-    return ECONOMY_HEADERS + ["source"], [row + [event.source]
-                                          for row, event in zip(rows, analysis.events)]
+    if any(totals.earned_by_source is not None or totals.spent_by_source is not None
+           for totals in analysis.summary.economy):
+        # Only when a source was named: by a "reward" popup of the rules, or in the answers.
+        headers.append("source")
+        rows = [row + [event.source] for row, event in zip(rows, analysis.events)]
+    return with_games((headers, rows), [event.game for event in analysis.events])
 
 
 def cycles_table(cycles: Sequence[Cycle]) -> Table:
@@ -247,7 +280,10 @@ def coverage_row(item: CoverageItem) -> List[object]:
 
 
 def coverage_table(analysis: Analysis) -> Table:
-    return list(COVERAGE_HEADERS), [coverage_row(item) for item in analysis.coverage.items]
+    games = {attempt.index: attempt.game for attempt in analysis.timeline.attempts}
+    items = analysis.coverage.items
+    return with_games((list(COVERAGE_HEADERS), [coverage_row(item) for item in items]),
+                      [games.get(item.attempt_index or 0, "") for item in items])
 
 
 def screen_totals(analysis: Analysis) -> Table:

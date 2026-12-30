@@ -104,5 +104,12 @@ class UnitClockTest(unittest.TestCase):
         self.assertEqual(parse_timer("Th 1:30", timer_format="m:ss").value, 90)
 
 
+
+class DecimalMarkTest(unittest.TestCase):
+    def test_three_digits_are_a_group_unless_the_mark_is_known(self):
+        self.assertEqual(parse_number("0.125", decimals=True).value, 125)
+        self.assertEqual(parse_number("0.125", decimals=True, decimal_marks=".").value, 0.125)
+        self.assertEqual(parse_number("1,250", decimals=True, decimal_marks=".").value, 1250)
+
 if __name__ == "__main__":
     unittest.main()
