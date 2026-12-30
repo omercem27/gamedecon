@@ -10,8 +10,8 @@ struct CommandLineSpec {
   /// Shown after "usage:" whenever the command line is wrong, and for --help.
   let usage: String
   /// How many arguments without a leading "--" the tool takes.
-  let positionalCount: ClosedRange<Int>
-  /// Options followed by a value, without the dashes ("fps" for `--fps 4`). May be repeated.
+  let positionalCount: Int
+  /// Options followed by a value, without the dashes ("fps" for `--fps 4`).
   let valueOptions: Set<String>
   /// Options that are simply present or absent ("fast" for `--fast`).
   let flags: Set<String>
@@ -20,7 +20,7 @@ struct CommandLineSpec {
 /// A parsed command line. Typed getters throw a usage error when a value has the wrong form.
 struct ParsedArguments {
   let positional: [String]
-  fileprivate let values: [String: [String]]
+  fileprivate let values: [String: String]
   fileprivate let presentFlags: Set<String>
   fileprivate let spec: CommandLineSpec
 
@@ -29,14 +29,9 @@ struct ParsedArguments {
     return presentFlags.contains(flag)
   }
 
-  /// Every value given for a repeatable option, in order.
-  func strings(_ name: String) -> [String] {
-    return values[name] ?? []
-  }
-
   /// The value of an option (the last one when repeated), or nil when it was not given.
   func string(_ name: String) -> String? {
-    return values[name]?.last
+    return values[name]
   }
 
   func string(_ name: String, default fallback: String) -> String {
@@ -74,7 +69,7 @@ func usageFailure(_ problem: String, spec: CommandLineSpec) -> ToolFailure {
 /// `--help` prints the usage and ends the tool successfully.
 func parseCommandLine(_ arguments: [String], spec: CommandLineSpec) throws -> ParsedArguments {
   var positional: [String] = []
-  var values: [String: [String]] = [:]
+  var values: [String: String] = [:]
   var flags: Set<String> = []
   var index = 0
   while index < arguments.count {
@@ -95,17 +90,14 @@ func parseCommandLine(_ arguments: [String], spec: CommandLineSpec) throws -> Pa
       guard index < arguments.count else {
         throw usageFailure("\(argument) needs a value after it", spec: spec)
       }
-      values[name, default: []].append(arguments[index])
+      values[name] = arguments[index]
       index += 1
     } else {
       throw usageFailure("unknown option \(argument)", spec: spec)
     }
   }
-  guard spec.positionalCount.contains(positional.count) else {
-    let expected = spec.positionalCount.lowerBound == spec.positionalCount.upperBound
-      ? "\(spec.positionalCount.lowerBound)"
-      : "\(spec.positionalCount.lowerBound) to \(spec.positionalCount.upperBound)"
-    throw usageFailure("expected \(expected) file or folder name(s), but got \(positional.count)", spec: spec)
+  guard positional.count == spec.positionalCount else {
+    throw usageFailure("expected \(spec.positionalCount) file or folder name(s), but got \(positional.count)", spec: spec)
   }
   return ParsedArguments(positional: positional, values: values, presentFlags: flags, spec: spec)
 }

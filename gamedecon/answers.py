@@ -356,9 +356,9 @@ class _Reader:
             return None
         return float(value)
 
-    def whole(self, data: Dict[str, object], key: str, where: str, needed: bool = False,
-              lowest: float = 0) -> Optional[int]:
-        value = self.number(data, key, where, needed, lowest)
+    def whole(self, data: Dict[str, object], key: str, where: str, lowest: float = 0
+              ) -> Optional[int]:
+        value = self.number(data, key, where, lowest=lowest)
         if value is not None and value != int(value):
             self.problem(where, '"%s" must be a whole number' % key)
             return None

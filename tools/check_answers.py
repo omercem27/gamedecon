@@ -1,4 +1,4 @@
-"""The way with answers.json, from the recording to the workbook, on the generated demo.
+"""The whole way, from the recording to the workbook, on the generated demo.
 
     python3 tools/check_answers.py          (make check runs it after `make demo`)
 

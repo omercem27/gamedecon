@@ -56,27 +56,13 @@ def _csv_value(value: object) -> object:
 
 # --- report.md ----------------------------------------------------------------------------
 
-def _money(value: object) -> str:
-    if value is None:
-        return "-"
-    number = float(value)  # type: ignore[arg-type]
-    if number.is_integer():
-        return "%d" % number
-    # Cents stay cents ($1.05 is not 1.1); a float's last-digit noise is dropped.
-    return ("%.2f" % number).rstrip("0").rstrip(".")
-
-
 def exact_amount(value: object, sign: bool = False) -> str:
-    """An amount of an answer as the workbook has it: every digit, and never as 1.2e+06."""
+    """An amount as the workbook has it: every digit, and never as 1.2e+06."""
     if value is None:
         return "-"
     number = round(float(value), DECIMALS) or 0.0  # type: ignore[arg-type]
     text = ("%.*f" % (DECIMALS, number)).rstrip("0").rstrip(".")
     return "+" + text if sign and number > 0 else text
-
-
-def _printer(analysis: Analysis) -> Callable[[object], str]:
-    return exact_amount if analysis.answered else _money
 
 
 def _time_section(analysis: Analysis) -> List[str]:
@@ -91,8 +77,7 @@ def _time_section(analysis: Analysis) -> List[str]:
                            ("Unrecognised", split.unrecognised)):
         lines.append("| %s | %.1f | %.0f%% |" % (label, seconds, 100 * seconds / session))
     lines += ["", "Ads watched: %d (%s)." % (
-        summary.ad_views, "one that went on after the player looked away counts once"
-        if analysis.answered else "ad screens in a row count as one ad")]
+        summary.ad_views, "one that went on after the player looked away counts once")]
     if summary.ads_by_kind:
         lines.append("By kind: %s." % ", ".join("%d %s" % (count, kind) for kind, count
                                                 in summary.ads_by_kind.items()))
@@ -119,11 +104,11 @@ def _attempts_section(analysis: Analysis) -> List[str]:
     lines = ["## Attempts", "", "| # | Video | Level | Try | Start | End | Play (s) | Result | "
              "Difficulty | Timer | Boosters | Confidence |",
              "|---:|---|---:|---:|---|---|---:|---|---|---|---|---|"]
-    money = _printer(analysis)
     for attempt in analysis.timeline.attempts:
         timer = ""
         if attempt.timer_start is not None:
-            timer = "%s -> %s" % (money(attempt.timer_start), money(attempt.timer_end))
+            timer = "%s -> %s" % (exact_amount(attempt.timer_start),
+                                  exact_amount(attempt.timer_end))
         boosters = ", ".join(sorted({use.name for use in attempt.boosters_used}))
         result = attempt.result + (" (%s)" % attempt.end_reason if attempt.end_reason else "")
         lines.append("| %d | %s | %s | %d | %s | %s | %.1f | %s | %s | %s | %s | %s |" % (
@@ -134,35 +119,25 @@ def _attempts_section(analysis: Analysis) -> List[str]:
     return lines
 
 
-def _balance_check(totals: CurrencyTotals, money: Callable[[object], str]) -> str:
+def _balance_check(totals: CurrencyTotals) -> str:
     """Start + earned - spent - resets (+ changes between files) against the end balance."""
     if totals.start_balance is None or totals.end_balance is None:
         return "no start or end balance was read"
     expected = (totals.start_balance + (totals.earned or 0) - (totals.spent or 0) - totals.reset
                 + totals.between_recordings)
     verdict = "matches" if abs(expected - totals.end_balance) < 1e-6 else \
-        "does not match: %s unaccounted (%s)" % (
-            money(totals.end_balance - expected), "changes the counter was not seen making"
-            if totals.unexplained is None else "no money entry says why")
+        "does not match: %s unaccounted (no money entry says why)" % (
+            exact_amount(totals.end_balance - expected))
     return "%s + %s - %s%s%s = %s; the end balance %s %s" % (
-        money(totals.start_balance), money(totals.earned or 0), money(totals.spent or 0),
-        " - %s reset" % money(totals.reset) if totals.reset else "",
-        " + %s between files" % money(totals.between_recordings)
+        exact_amount(totals.start_balance), exact_amount(totals.earned or 0),
+        exact_amount(totals.spent or 0),
+        " - %s reset" % exact_amount(totals.reset) if totals.reset else "",
+        " + %s between files" % exact_amount(totals.between_recordings)
         if totals.between_recordings else "",
-        money(expected), money(totals.end_balance), verdict)
+        exact_amount(expected), exact_amount(totals.end_balance), verdict)
 
 
 def _source_lines(totals: CurrencyTotals) -> List[str]:
-    """What the reward popups explain; only when the rules have "reward" popups."""
-    if totals.earned_by_source is None or totals.earned is None:
-        return []
-    named = ", ".join("%s: %s" % (source, _money(amount))
-                      for source, amount in totals.earned_by_source.items())
-    rest = round(totals.earned - sum(totals.earned_by_source.values()), 9)
-    return ["- Earned by source named on a popup: %s; no source named: %s" % (named, _money(rest))]
-
-
-def _answered_source_lines(totals: CurrencyTotals) -> List[str]:
     """What paid the currency, and what it paid for, as the answers name it."""
     lines = ["- Earned through: " + ", ".join(
         "%s: %s" % item for item in sorted((label, exact_amount(paid)) for label, paid
@@ -187,12 +162,11 @@ def _answered_source_lines(totals: CurrencyTotals) -> List[str]:
 
 
 def _balance_line(totals: CurrencyTotals, analysis: Analysis) -> str:
-    money = _printer(analysis)
-    line = "- Balance: %s at the start, %s at the end" % (money(totals.start_balance),
-                                                          money(totals.end_balance))
-    readings = analysis.readings.get(totals.counter) if analysis.answered else None
+    line = "- Balance: %s at the start, %s at the end" % (exact_amount(totals.start_balance),
+                                                          exact_amount(totals.end_balance))
+    readings = analysis.readings[totals.counter]
     if readings:
-        # A counter can show for the first time long after the recording began.
+        # A balance can show for the first time long after the recording began.
         line += " (first seen at %s %s, last at %s %s)" % tuple(
             part for reading in (readings[0], readings[-1])
             for part in (reading.frame.video, timecode(reading.frame.ms)))
@@ -200,7 +174,7 @@ def _balance_line(totals: CurrencyTotals, analysis: Analysis) -> str:
 
 
 def _summary_values(summary: Summary) -> Dict[str, object]:
-    """summary.json; keys that only some games or ways of working have are left out when empty."""
+    """summary.json; keys that only some games have are left out when empty."""
     values = dataclasses.asdict(summary)
     for part, keys in [(totals, ("earned_by_source", "spent_by_source", "unexplained", "remarks"))
                        for totals in values["economy"]] + [(values, ("cycles", "ads_by_kind"))]:
@@ -211,28 +185,26 @@ def _summary_values(summary: Summary) -> Dict[str, object]:
 
 
 def _currency_lines(totals: CurrencyTotals, analysis: Analysis) -> List[str]:
-    money = _printer(analysis)
-    sources = _answered_source_lines(totals) if analysis.answered else _source_lines(totals)
-    by_level = ", ".join("level %s: %s" % (level, money(amount))
+    by_level = ", ".join("level %s: %s" % (level, exact_amount(amount))
                          for level, amount in totals.earned_by_level.items()) or "-"
-    spent = ", ".join("%s: %s" % (label, money(amount))
+    spent = ", ".join("%s: %s" % (label, exact_amount(amount))
                       for label, amount in sorted(totals.spent_by_label.items())) or "-"
     return [
         "### %s" % totals.counter, "",
         _balance_line(totals, analysis),
         "- Earned: %s; spent: %s%s%s" % (
-            money(totals.earned), money(totals.spent),
-            "; taken by resets: %s" % money(totals.reset) if totals.reset else "",
-            "; changed between recording files: %s" % money(totals.between_recordings)
+            exact_amount(totals.earned), exact_amount(totals.spent),
+            "; taken by resets: %s" % exact_amount(totals.reset) if totals.reset else "",
+            "; changed between recording files: %s" % exact_amount(totals.between_recordings)
             if totals.between_recordings else ""),
-        "- Check: %s" % _balance_check(totals, money)] + [
+        "- Check: %s" % _balance_check(totals)] + [
         "- Not certain: %s" % remark for remark in totals.remarks or []] + [
-        "- Earned per level: %s" % by_level] + sources + [
+        "- Earned per level: %s" % by_level] + _source_lines(totals) + [
         "- Spent on: %s" % spent,
-        "- Typical spend per failed attempt: %s" % money(totals.spend_per_fail),
-        "- Typical price of a continue: %s" % money(totals.typical_continue_price),
-        "- Per minute of play: earned %s, spent %s" % (money(totals.earned_per_play_minute),
-                                                       money(totals.spent_per_play_minute)),
+        "- Typical spend per failed attempt: %s" % exact_amount(totals.spend_per_fail),
+        "- Typical price of a continue: %s" % exact_amount(totals.typical_continue_price),
+        "- Per minute of play: earned %s, spent %s" % (
+            exact_amount(totals.earned_per_play_minute), exact_amount(totals.spent_per_play_minute)),
         "",
     ]
 
@@ -240,24 +212,21 @@ def _currency_lines(totals: CurrencyTotals, analysis: Analysis) -> List[str]:
 def _economy_section(analysis: Analysis) -> List[str]:
     lines = ["## Economy", ""]
     if not analysis.summary.economy:
-        return lines + ["No currency is listed in the answers." if analysis.answered else
-                        "No currency counter is declared in the rules.", ""]
+        return lines + ["No currency is listed in the answers.", ""]
     for totals in analysis.summary.economy:
         lines += _currency_lines(totals, analysis)
     lines += ["| Time | Counter | Change | Balance | Screen | Level | Label | Confidence |",
               "|---|---|---:|---:|---|---:|---|---|"]
-    money = _printer(analysis)
     for event in analysis.events:
-        change = exact_amount(event.delta, sign=True) if analysis.answered else "%+g" % event.delta
         lines.append("| %s %s | %s | %s | %s | %s | %s | %s | %s |" % (
-            event.frame.video, timecode(event.frame.ms), event.counter, change,
-            money(event.after), event.screen,
+            event.frame.video, timecode(event.frame.ms), event.counter,
+            exact_amount(event.delta, sign=True), exact_amount(event.after), event.screen,
             level_text(event.level, event.game) if event.level is not None else "",
             event.label, event.confidence))
     return lines
 
 
-def _cycles_section(cycles: Sequence[Cycle], money: Callable[[object], str]) -> List[str]:
+def _cycles_section(cycles: Sequence[Cycle]) -> List[str]:
     """The stretches between the resets of a currency, for games without levels."""
     names = sorted({name for cycle in cycles for name in cycle.earned})
     lines = ["## Cycles", "",
@@ -272,8 +241,8 @@ def _cycles_section(cycles: Sequence[Cycle], money: Callable[[object], str]) -> 
                      % (cycle.counter, cycle.number, cycle.start.video, timecode(cycle.start.ms),
                         cycle.end.video, timecode(cycle.end.ms), cycle.recorded_seconds,
                         cycle.play_seconds, cycle.ad_seconds, cycle.ads_watched,
-                        money(cycle.start_balance), money(cycle.end_balance),
-                        "".join("%s | " % money(cycle.earned.get(name)) for name in names),
+                        exact_amount(cycle.start_balance), exact_amount(cycle.end_balance),
+                        "".join("%s | " % exact_amount(cycle.earned.get(name)) for name in names),
                         cycle.ended_by, cycle.cut_by_recording))
     return lines
 
@@ -293,7 +262,7 @@ def markdown(analysis: Analysis, coverage_report: Sequence[str]) -> str:
     lines += ["Analysis id: %s (GameDecon %s)" % (summary.analysis_id, summary.gamedecon), ""]
     lines += _time_section(analysis) + [""] + _levels_section(analysis) + [""]
     if summary.cycles is not None:
-        lines += _cycles_section(summary.cycles, _printer(analysis)) + [""]
+        lines += _cycles_section(summary.cycles) + [""]
     lines += _attempts_section(analysis) + [""] + _economy_section(analysis) + [""]
     lines += ["## Coverage", "", "```"] + list(coverage_report) + ["```", ""]
     return "\n".join(lines)
@@ -322,8 +291,8 @@ def clips_page(analysis: Analysis) -> str:
 # --- everything ---------------------------------------------------------------------------
 
 def write_reports(analysis: Analysis, out_dir: str, has_timer: bool, has_board: bool,
-                  coverage_report: Sequence[str]) -> List[str]:
-    """Write the CSVs, summary.json, report.md and clips.html; return the paths written."""
+                  coverage_report: Sequence[str]) -> None:
+    """Write the CSVs, summary.json, report.md and clips.html."""
     os.makedirs(out_dir, exist_ok=True)
     tables: Dict[str, Table] = {
         "frames.csv": frames_table(analysis), "screens.csv": screens_table(analysis),
@@ -331,16 +300,11 @@ def write_reports(analysis: Analysis, out_dir: str, has_timer: bool, has_board: 
         "counters.csv": counters_table(analysis), "economy.csv": economy_table(analysis),
         "levels.csv": levels_table(analysis), "coverage.csv": coverage_table(analysis),
     }
-    written = []
     for name, table in tables.items():
-        path = os.path.join(out_dir, name)
-        write_csv(path, table)
-        written.append(path)
-    summary_path = os.path.join(out_dir, "summary.json")
-    write_atomically(summary_path, lambda handle: json.dump(
+        write_csv(os.path.join(out_dir, name), table)
+    write_atomically(os.path.join(out_dir, "summary.json"), lambda handle: json.dump(
         _summary_values(analysis.summary), handle, indent=2, ensure_ascii=False))
-    report_path = os.path.join(out_dir, "report.md")
-    write_atomically(report_path, lambda handle: handle.write(markdown(analysis, coverage_report)))
-    clips_path = os.path.join(out_dir, "clips.html")
-    write_atomically(clips_path, lambda handle: handle.write(clips_page(analysis)))
-    return written + [summary_path, report_path, clips_path]
+    write_atomically(os.path.join(out_dir, "report.md"),
+                     lambda handle: handle.write(markdown(analysis, coverage_report)))
+    write_atomically(os.path.join(out_dir, "clips.html"),
+                     lambda handle: handle.write(clips_page(analysis)))

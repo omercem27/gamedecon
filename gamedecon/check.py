@@ -63,7 +63,7 @@ class Asked:
     """A finding as the workbook lists it (deliver.py)."""
     id: str
     text: str
-    severity: str                      # one of model.SEVERITIES
+    severity: str                      # "problem", "warning" or "info"
     settled_why: str
     video: str
     start_ms: int

@@ -10,15 +10,14 @@ worst thing GameDecon can produce, so this module follows one rule above all oth
 How a text is read:
 
 1. The text is split into words. A word is number-like when it has at least one digit and
-   every other character is a separator, a declared suffix (K, M, ...) or a letter that
+   every other character is a separator, an allowed suffix (K, M, ...) or a letter that
    looks like a digit. Number-like words next to each other form one token ("1 250").
 2. The token is tried as written. Only if that fails are the look-alike letters replaced
    by digits and the token tried again; the result then has status "repaired".
 3. Without a suffix, every ".", "," or space between digits is a grouping mark and must be
    followed by exactly three digits ("1.250" = "1,250" = 1250; "12.5" is unparsed, because
    it is most likely a number that lost its suffix). With a K or M suffix the last
-   separator is the decimal mark ("12.5K" = 12500) and `resolution` says how coarsely the
-   screen rounded the real value (100 for "12.5K").
+   separator is the decimal mark ("12.5K" = 12500).
 
 Timers are read the same way, as "m:ss" (also "h:mm:ss") or as plain seconds. The separator
 of a timer may be read as ":", ".", ";" or a space. A clock with unit letters ("1h 5m 47s") is
@@ -30,10 +29,10 @@ gamedecon`, `python3 -m unittest discover -s tests`), which is the only supporte
 """
 import re
 from dataclasses import dataclass
-from typing import Callable, List, Match, Optional, Pattern, Sequence, Tuple
+from typing import Callable, List, Match, Optional, Pattern, Tuple
 
 # Letters and signs that text recognition confuses with digits, and the digit each stands
-# for. The list is the one in docs/DESIGN_RULES.md ("Number recognition").
+# for.
 LOOKALIKE_DIGITS = {
     "O": "0", "o": "0", "D": "0", "Q": "0",
     "I": "1", "l": "1", "|": "1",
@@ -53,19 +52,17 @@ CYRILLIC_TO_LATIN = {
 }
 _CYRILLIC_TABLE = str.maketrans(CYRILLIC_TO_LATIN)
 
-# What a suffix multiplies the number by. A counter declares which of these it may show.
+# What a suffix multiplies the number by.
 SUFFIX_MULTIPLIERS = {"K": 10 ** 3, "M": 10 ** 6, "B": 10 ** 9, "T": 10 ** 12}
-# Suffix letters are matched as written: "K" and "M" as the product brief names them ("12.5K",
-# "1M"), and a lower-case "k". A lower-case "m" is left out on purpose: next to a number it is
-# usually minutes ("24m" on a refill timer), not millions. A game that writes "1.5m" for
-# millions declares "KMkm".
+# Suffix letters are matched as written: "K" and "M" ("12.5K", "1M"), and a lower-case "k". A
+# lower-case "m" is left out on purpose: next to a number it is usually minutes ("24m" on a
+# refill timer), not millions.
 DEFAULT_SUFFIXES = "KMk"
 
 GROUP_SIZE = 3  # thousands are written in groups of three digits ("1,250,000")
 SECONDS_PER_MINUTE = 60
 SECONDS_PER_HOUR = 3600
-TIMER_FORMATS = ("m:ss", "seconds", "h:m:s")
-# "h:m:s": clocks written with unit letters, "0h:14m:30s", "14m 30s", "45s".
+# Clocks written with unit letters: "0h:14m:30s", "14m 30s", "45s".
 _UNIT_DIGIT = "[0-9OoIl]"
 _UNIT_CLOCK = re.compile(
     r"(?<![\w])(?:(%s{1,3})\s*h\s*[:.]?\s*)?(?:(%s{1,2})\s*m\s*[:.]?\s*)?(?:(%s{1,2})\s*s)?(?![\w])"
@@ -87,11 +84,11 @@ def _character_class(characters: str) -> str:
     return "[" + re.escape(characters) + "]"
 
 
-# The regular expression source for one number-like token, for use inside rule patterns
+# The regular expression source for one number-like token, for use inside patterns
 # through the placeholder "{number}". One word is digits and look-alike letters with single
 # separators between them and an optional suffix; it needs at least one real digit and
 # never stops in the middle of a longer word. Further such words may follow after single
-# spaces. "(?-i:" keeps the token case-sensitive inside the case-insensitive rule patterns:
+# spaces. "(?-i:" keeps the token case-sensitive inside the case-insensitive patterns:
 # "S" is a look-alike of 5, "s" is not.
 _LOOKALIKE_LETTERS = "".join(sorted(LOOKALIKE_DIGITS))
 _SUFFIX_LETTERS = "".join(sorted(SUFFIX_MULTIPLIERS))
@@ -116,8 +113,8 @@ _MINUTES_SECONDS = re.compile(r"(\d+)" + _CLOCK_SEPARATOR + r"(\d\d)")
 _HOURS_MINUTES_SECONDS = re.compile(
     r"(\d+)" + _CLOCK_SEPARATOR + r"(\d\d)" + _CLOCK_SEPARATOR + r"(\d\d)")
 
-# A token parser returns (value, resolution), or None when the token is not a valid number.
-_TokenParser = Callable[[str], Optional[Tuple[float, float]]]
+# A token parser returns the value, or None when the token is not a valid number.
+_TokenParser = Callable[[str], Optional[float]]
 
 
 @dataclass(frozen=True)
@@ -126,24 +123,20 @@ class ParsedNumber:
 
     `status` is "ok" (read as written), "repaired" (read after replacing look-alike
     letters), "unparsed" (text was there but no whole token is a valid number) or "missing"
-    (the text was empty). `value` is None unless the status is ok or repaired. `resolution`
-    is the smallest step the text can show (1 for "1250", 100 for "12.5K"). `token` is the
-    part of the text that was taken for the number, as written, so callers can record it
-    ("" when nothing number-like was found).
+    (the text was empty). `value` is None unless the status is ok or repaired. `token` is the
+    part of the text that was taken for the number, as written ("" when nothing number-like was
+    found).
     """
     value: Optional[float]
     status: str
-    resolution: float = 1.0
     token: str = ""
 
 
 def compile_pattern(source: str) -> Pattern[str]:
-    """Compile a pattern from the rules file: case-insensitive, with "{number}" expanded.
+    """Compile a pattern as the agent types it: case-insensitive, with "{number}" expanded.
 
-    Every rule pattern goes through this one function so they all behave the same. Rule
-    authors write `x\\s*({number})` instead of their own digit pattern; the capture then
-    always covers the whole token, look-alike letters included. Raises `re.error` for an
-    invalid pattern.
+    `x\\s*({number})` captures the whole token, look-alike letters included. Raises `re.error`
+    for an invalid pattern.
     """
     return re.compile(source.replace(NUMBER_PLACEHOLDER, NUMBER_TOKEN), re.IGNORECASE)
 
@@ -157,7 +150,7 @@ def is_number_like(word: str, suffixes: str = DEFAULT_SUFFIXES) -> bool:
     """True when `word` could be a number: it has a digit and nothing foreign to a number.
 
     Every character other than a digit must be a separator, a look-alike letter, or one of
-    the declared `suffixes` at the very end.
+    the `suffixes` at the very end.
     """
     mantissa, _ = _split_suffix(word, suffixes)
     if not any(character in _DIGITS for character in mantissa):
@@ -170,7 +163,7 @@ def is_number_like(word: str, suffixes: str = DEFAULT_SUFFIXES) -> bool:
 
 
 def repair_lookalikes(token: str, suffixes: str = "") -> str:
-    """Replace the look-alike letters of a token by digits, keeping a declared suffix."""
+    """Replace the look-alike letters of a token by digits, keeping an allowed suffix."""
     mantissa, _ = _split_suffix(token, suffixes)
     suffix = token[len(mantissa):]
     repaired = "".join(LOOKALIKE_DIGITS.get(character, character) for character in mantissa)
@@ -181,7 +174,7 @@ def repair_number_tokens(text: str) -> str:
     """Repair the look-alike letters inside the number-like words of `text`.
 
     Words that are not number-like stay exactly as they are ("Level 1O" becomes "Level 10";
-    the "l" of "Level" is untouched). The level label uses this for its second try.
+    the "l" of "Level" is untouched).
     """
     return re.sub(r"\S+", _repaired_word, text)
 
@@ -197,83 +190,65 @@ def _repaired_word(match: Match[str]) -> str:
 
 def parse_number(text: str, pattern: Optional[Pattern[str]] = None, decimals: bool = False,
                  suffixes: str = DEFAULT_SUFFIXES, decimal_marks: str = "") -> ParsedNumber:
-    """Read one number (a currency balance, a move count, a booster count) from `text`.
+    """Read one number (a currency balance, a move count) from `text`.
 
     Without `pattern` the first number-like token of the text is the number. With a
     `pattern` (from `compile_pattern`) its first group locates the number. The group must
     capture the whole token: when more of the number lies directly outside the match, the
     reading is "unparsed". `decimals` allows a decimal mark without a suffix ("12.5");
-    `suffixes` lists the suffix letters the counter may show; `decimal_marks` the marks known
-    to stand before a fraction even when three digits follow ("0.125"; only `track` uses it).
+    `suffixes` lists the suffix letters the number may have; `decimal_marks` the marks known
+    to stand before a fraction even when three digits follow ("0.125").
     """
-    def parse_token(token: str) -> Optional[Tuple[float, float]]:
+    def parse_token(token: str) -> Optional[float]:
         return _parse_number_token(token, decimals, suffixes, decimal_marks)
 
     return _read_text(text, pattern, suffixes, parse_token)
 
 
-def parse_timer(text: str, pattern: Optional[Pattern[str]] = None, timer_format: str = "",
-                decimals: bool = False) -> ParsedNumber:
+def parse_timer(text: str, pattern: Optional[Pattern[str]] = None, decimals: bool = False,
+                clock_only: bool = False) -> ParsedNumber:
     """Read a timer from `text` and return its value in seconds.
 
-    `timer_format` is "m:ss" (also reads "h:mm:ss"), "seconds", or "" to decide per text: a
-    token that reads as a clock is one, anything else is plain seconds. Declare the format
-    when you know it: in "m:ss" a token without a separator is rejected, because "130" may
-    be "1:30" with the colon lost.
+    A token that reads as a clock ("1:30", "1:02:03") is one, anything else is plain seconds;
+    with `clock_only` a token without a separator is rejected, because "130" may be "1:30" with
+    the colon lost.
     """
-    if timer_format and timer_format not in TIMER_FORMATS:
-        raise ValueError("timer_format must be one of %s or empty, not %r"
-                         % (", ".join(TIMER_FORMATS), timer_format))
-    if timer_format == "h:m:s":
-        return _parse_unit_clock(text, pattern)
-
-    def parse_token(token: str) -> Optional[Tuple[float, float]]:
-        return _parse_timer_token(token, timer_format, decimals)
+    def parse_token(token: str) -> Optional[float]:
+        clock = _parse_clock(token)
+        return clock if clock is not None or clock_only else _parse_plain_number(token, decimals)
 
     return _read_text(text, pattern, "", parse_token)
 
 
-def _parse_unit_clock(text: str, pattern: Optional[Pattern[str]]) -> ParsedNumber:
-    """Read "0h:14m:30s" as 870 seconds. Only with the format "h:m:s", so that "24m" on any
-    other counter is never taken as a time. Letters read for digits ("Oh:4m:2s") are repaired."""
+def parse_unit_clock(text: str) -> ParsedNumber:
+    """Read "0h:14m:30s" as 870 seconds. Letters read for digits ("Oh:4m:2s") are repaired."""
     cleaned = " ".join(fold_cyrillic_lookalikes(text).split())
-    before = after = ""
     if not cleaned:
         return ParsedNumber(None, "missing")
-    if pattern is not None:
-        match = pattern.search(cleaned)
-        if match is None or not (match.group(1) or "").strip():
-            return ParsedNumber(None, "unparsed")
-        # Where the group reaches the edge of the match, the text beyond it may continue the
-        # clock; what the pattern itself matched around the group is the author's business.
-        before = cleaned[:match.start(1)] if match.start(1) == match.start() else ""
-        after = cleaned[match.end(1):] if match.end(1) == match.end() else ""
-        cleaned = match.group(1)
     for match in _UNIT_CLOCK.finditer(cleaned):
         parts = match.groups()
         if not any(parts):
             continue
-        exact = pattern is not None and match.group(0).strip() == cleaned.strip()
-        is_cut = _exact_clock_is_cut if exact else _clock_is_cut
-        if is_cut(before + cleaned[:match.start()], parts, cleaned[match.end():] + after):
+        if _clock_is_cut(cleaned[:match.start()], parts, cleaned[match.end():]):
             return ParsedNumber(None, "unparsed", token=match.group(0).strip())
         raw = "".join(part or "" for part in parts)
         digits = [None if part is None else int(repair_lookalikes(part)) for part in parts]
         seconds = (digits[0] or 0) * SECONDS_PER_HOUR + (digits[1] or 0) * SECONDS_PER_MINUTE \
             + (digits[2] or 0)
         status = "ok" if raw.isdigit() else "repaired"
-        return ParsedNumber(float(seconds), status, 1.0, match.group(0))
+        return ParsedNumber(float(seconds), status, match.group(0))
     return ParsedNumber(None, "unparsed")
 
 
-def _clock_is_cut(before: str, parts: Sequence[Optional[str]], after: str) -> bool:
+def _clock_is_cut(before: str, parts: Tuple[Optional[str], ...], after: str) -> bool:
     """True when the word right before or after a unit clock is most likely a misread part of
     it: "Th 59m 44s" and "1h 5im 47s" would lose the hour or the minutes without a sign of it.
     What the lost part said is not guessed. Such a word holds a digit, is a single letter, or
     is at most three letters ending in a unit that the clock lacks on that side ("Th", "Tm").
     Any other word ("in 1h 5m", "5m left") is no part of the clock. After the seconds a clock
     is complete."""
-    larger, smaller = _missing_units(parts)
+    units = [unit for unit, part in zip("hms", parts) if part is not None]
+    larger, smaller = "hms"[:"hms".index(units[0])], "hms"["hms".index(units[-1]) + 1:]
     for word, missing in ((_WORD_BEFORE.search(before), larger),
                           (_WORD_AFTER.match(after) if smaller else None, smaller)):
         if word is None:
@@ -286,37 +261,9 @@ def _clock_is_cut(before: str, parts: Sequence[Optional[str]], after: str) -> bo
     return False
 
 
-def _exact_clock_is_cut(before: str, parts: Sequence[Optional[str]], after: str) -> bool:
-    """`_clock_is_cut` for a clock that is all the rule's pattern captured. Its author chose the
-    clock on a text that may hold other numbers ("Day 3 5h 10m", "5h 10m 3/5"), so a number next
-    to it is no doubt as such. Lost hours still are: without hours the text before is judged as
-    strictly as ever. With hours only a digit that touches them or a day count is a doubt, and
-    after the clock only a digit that touches it, what still ends in a missing unit ("5im",
-    "5 47s", "lls", "Tm"), and after bare hours a number that ends the text ("1h 5")."""
-    larger, smaller = _missing_units(parts)
-    if larger:
-        if _clock_is_cut(before, parts, ""):
-            return True
-    elif re.search(r"\d(?:[.'’]?|\s*d['’]?[\s:.]*)$", before):
-        return True
-    if not smaller:
-        return False
-    lost = r"(?:\w{1,3}[\s:.]+)?(?:\w*\d\w*|%s{1,2}\s*)[%s]\b" % (_UNIT_DIGIT, smaller)
-    if "m" in smaller:
-        lost += r"|\w{0,2}m\b|\d{1,2}$"
-    return re.match(r"\d|['’]?[\s:.]*(?:%s)" % lost, after) is not None
-
-
-def _missing_units(parts: Sequence[Optional[str]]) -> Tuple[str, str]:
-    """The units (of "hms") that a clock lacks before its first and after its last part."""
-    units = [unit for unit, part in zip("hms", parts) if part is not None]
-    return "hms"[:"hms".index(units[0])], "hms"["hms".index(units[-1]) + 1:]
-
-
 def text_of_value(text: str, value: float) -> str:
     """The part of `text` that reads as `value`, as written, with the total of a "6/60"; "" when
-    no part does. For showing a value without the rest of the text; the value itself is read
-    with the counter's rules."""
+    no part does."""
     cleaned = " ".join(text.split())
     folded = fold_cyrillic_lookalikes(cleaned)
     spans = [match.span() for match in _UNIT_CLOCK.finditer(folded) if any(match.groups())]
@@ -330,7 +277,7 @@ def text_of_value(text: str, value: float) -> str:
         part = cleaned[start:end].strip()
         if value in (parse_number(part, suffixes=suffixes).value,
                      parse_number(part, decimals=True, suffixes=suffixes).value,
-                     parse_timer(part).value, parse_timer(part, timer_format="h:m:s").value):
+                     parse_timer(part).value, parse_unit_clock(part).value):
             total = _TOTAL_AFTER.match(folded, end)
             return part + (cleaned[end:total.end()] if total else "")
     return ""
@@ -360,12 +307,12 @@ def _read_token(token: str, suffixes: str, parse_token: _TokenParser) -> ParsedN
     as_written = fold_cyrillic_lookalikes(token)
     parsed = parse_token(as_written)
     if parsed is not None:
-        return ParsedNumber(parsed[0], "ok", parsed[1], token)
+        return ParsedNumber(parsed, "ok", token)
     repaired = repair_lookalikes(as_written, suffixes)
     if repaired != as_written:
         parsed = parse_token(repaired)
         if parsed is not None:
-            return ParsedNumber(parsed[0], "repaired", parsed[1], token)
+            return ParsedNumber(parsed, "repaired", token)
     return ParsedNumber(None, "unparsed", token=token)
 
 
@@ -386,7 +333,7 @@ def _first_number_like_token(text: str, suffixes: str) -> str:
 
 
 def _captured_token(text: str, pattern: Pattern[str], suffixes: str) -> Tuple[str, bool]:
-    """Find the token a rule pattern captures. Returns (token, captured whole).
+    """Find the token a pattern captures. Returns (token, captured whole).
 
     The pattern is tried on the text as written and then with Cyrillic look-alikes folded
     to Latin (so "x3" is found when the "x" came back as U+0445). The first match of a
@@ -409,7 +356,7 @@ def _captured_token(text: str, pattern: Pattern[str], suffixes: str) -> Tuple[st
 def _capture_is_whole(text: str, match: Match[str], suffixes: str) -> bool:
     """True when the first group of `match` does not cut a number in two.
 
-    Characters the pattern itself matched around the group are the rule author's business
+    Characters the pattern itself matched around the group are its author's business
     ("x" before a booster count, "s" after seconds). Where the group reaches the edge of
     the match, the text beyond that edge must not continue the number.
     """
@@ -460,7 +407,7 @@ def _continues_before(text: str, start: int, suffixes: str) -> bool:
 
 
 def _split_suffix(token: str, suffixes: str) -> Tuple[str, int]:
-    """Split "12.5K" into ("12.5", 1000). Without a declared suffix: (token, 0)."""
+    """Split "12.5K" into ("12.5", 1000). Without an allowed suffix: (token, 0)."""
     if len(token) < 2:
         return token, 0
     letter = token[-1]
@@ -470,8 +417,8 @@ def _split_suffix(token: str, suffixes: str) -> Tuple[str, int]:
 
 
 def _parse_number_token(token: str, decimals: bool, suffixes: str,
-                        decimal_marks: str = "") -> Optional[Tuple[float, float]]:
-    """Read a whole token as a number. Returns (value, resolution) or None."""
+                        decimal_marks: str) -> Optional[float]:
+    """Read a whole token as a number, or None."""
     mantissa, multiplier = _split_suffix(token, suffixes)
     if multiplier:
         return _parse_suffixed_number(mantissa, multiplier)
@@ -496,19 +443,17 @@ def _grouped_integer(groups: List[str]) -> Optional[int]:
     return int("".join(groups))
 
 
-def _with_fraction(groups: List[str], multiplier: int) -> Optional[Tuple[float, float]]:
+def _with_fraction(groups: List[str], multiplier: int) -> Optional[float]:
     """Read digit groups whose last group is the fraction (["12", "5"] times 1000 = 12500)."""
     whole = _grouped_integer(groups[:-1])
     if whole is None:
         return None
     fraction = groups[-1]
     scale = 10 ** len(fraction)
-    value = (whole * scale + int(fraction)) * multiplier / scale
-    return value, multiplier / scale
+    return (whole * scale + int(fraction)) * multiplier / scale
 
 
-def _parse_plain_number(text: str, decimals: bool, decimal_marks: str = ""
-                        ) -> Optional[Tuple[float, float]]:
+def _parse_plain_number(text: str, decimals: bool, decimal_marks: str = "") -> Optional[float]:
     """Read a number without a suffix: separators are grouping marks.
 
     With `decimals`, a final "." or "," that is not followed by exactly three digits is the
@@ -524,45 +469,32 @@ def _parse_plain_number(text: str, decimals: bool, decimal_marks: str = ""
                                                 or marks[-1] in decimal_marks):
         return _with_fraction(groups, 1)
     whole = _grouped_integer(groups)
-    if whole is None:
-        return None
-    return float(whole), 1.0
+    return None if whole is None else float(whole)
 
 
-def _parse_suffixed_number(mantissa: str, multiplier: int) -> Optional[Tuple[float, float]]:
+def _parse_suffixed_number(mantissa: str, multiplier: int) -> Optional[float]:
     """Read the part before a K or M suffix: the last separator is the decimal mark."""
     split = _digit_groups(mantissa)
     if split is None:
         return None
     groups, marks = split
     if not marks:
-        return float(int(mantissa) * multiplier), float(multiplier)
+        return float(int(mantissa) * multiplier)
     return _with_fraction(groups, multiplier)
 
 
-def _parse_timer_token(token: str, timer_format: str,
-                       decimals: bool) -> Optional[Tuple[float, float]]:
-    """Read a whole token as a timer in seconds. Returns (seconds, resolution) or None."""
-    if timer_format == "seconds":
-        return _parse_plain_number(token, decimals)
-    clock = _parse_clock(token)
-    if timer_format == "m:ss" or clock is not None:
-        return clock
-    return _parse_plain_number(token, decimals)
-
-
-def _parse_clock(token: str) -> Optional[Tuple[float, float]]:
+def _parse_clock(token: str) -> Optional[float]:
     """Read "m:ss" or "h:mm:ss" (separator ":", ".", ";" or a space) as seconds."""
     match = _MINUTES_SECONDS.fullmatch(token)
     if match:
         minutes, seconds = int(match.group(1)), int(match.group(2))
         if seconds >= SECONDS_PER_MINUTE:
             return None
-        return float(minutes * SECONDS_PER_MINUTE + seconds), 1.0
+        return float(minutes * SECONDS_PER_MINUTE + seconds)
     match = _HOURS_MINUTES_SECONDS.fullmatch(token)
     if match:
         hours, minutes, seconds = (int(part) for part in match.groups())
         if minutes >= SECONDS_PER_MINUTE or seconds >= SECONDS_PER_MINUTE:
             return None
-        return float(hours * SECONDS_PER_HOUR + minutes * SECONDS_PER_MINUTE + seconds), 1.0
+        return float(hours * SECONDS_PER_HOUR + minutes * SECONDS_PER_MINUTE + seconds)
     return None

@@ -16,16 +16,11 @@ struct VideoSource {
   let storedWidth: Int
   let storedHeight: Int
   /// How the stored pictures are turned for display.
-  let preferredTransform: CGAffineTransform
   let rotation: Rotation
-  /// Average frames per second. Screen recordings store frames only when the screen changes, so
-  /// this is a description of the file, never something to compute frame times from.
-  let nominalFramesPerSecond: Double
   /// Where the video track ends. The file can be a little longer (its sound may run on).
   let videoEnd: CMTime
-  /// When the recording started, and where that date comes from ("metadata" or "file").
+  /// When the recording started.
   let recorded: Date
-  let recordedSource: String
 
   var durationMilliseconds: Int { return frameMilliseconds(duration) }
 
@@ -50,14 +45,13 @@ func loadVideoSource(path: String) async throws -> VideoSource {
       throw ToolFailure(message: "\(path) has no video track, so there are no frames to read.", code: ExitCode.media)
     }
     let duration = try await asset.load(.duration)
-    let (size, transform, frameRate) = try await track.load(.naturalSize, .preferredTransform, .nominalFrameRate)
+    let (size, transform) = try await track.load(.naturalSize, .preferredTransform)
     let trackRange = try await track.load(.timeRange)
-    let (recorded, recordedSource) = try await loadRecordingStart(asset: asset, path: path, duration: duration)
+    let recorded = try await loadRecordingStart(asset: asset, path: path, duration: duration)
     return VideoSource(path: path, asset: asset, track: track, duration: duration,
                        storedWidth: Int(size.width.rounded()), storedHeight: Int(size.height.rounded()),
-                       preferredTransform: transform, rotation: Rotation(preferredTransform: transform),
-                       nominalFramesPerSecond: Double(frameRate), videoEnd: trackRange.end,
-                       recorded: recorded, recordedSource: recordedSource)
+                       rotation: Rotation(preferredTransform: transform), videoEnd: trackRange.end,
+                       recorded: recorded)
   } catch let failure as ToolFailure {
     throw failure
   } catch {
@@ -66,16 +60,16 @@ func loadVideoSource(path: String) async throws -> VideoSource {
   }
 }
 
-/// When the recording started: the creation date stored in the file ("metadata"), or else the
-/// file's modification date minus the duration ("file"), which is right for a file that was saved
-/// when the recording stopped and not edited since.
-private func loadRecordingStart(asset: AVURLAsset, path: String, duration: CMTime) async throws -> (Date, String) {
+/// When the recording started: the creation date stored in the file, or else the file's
+/// modification date minus the duration, which is right for a file that was saved when the
+/// recording stopped and not edited since.
+private func loadRecordingStart(asset: AVURLAsset, path: String, duration: CMTime) async throws -> Date {
   if let item = try await asset.load(.creationDate), let date = try await item.load(.dateValue) {
-    return (date, "metadata")
+    return date
   }
   let attributes = try FileManager.default.attributesOfItem(atPath: path)
   let modified = attributes[.modificationDate] as? Date ?? Date()
-  return (modified.addingTimeInterval(-duration.seconds), "file")
+  return modified.addingTimeInterval(-duration.seconds)
 }
 
 /// A started reader that delivers decoded frames (32BGRA) in presentation order.
@@ -95,14 +89,13 @@ struct FrameReader {
   }
 }
 
-/// Starts reading frames from `start` to `end`. `decodedWidth` x `decodedHeight` is the size of the
+/// Starts reading frames from `start` on. `decodedWidth` x `decodedHeight` is the size of the
 /// stored picture the decoder should deliver; a size smaller than the stored one makes the
 /// (hardware) decoder scale, which is far cheaper than scaling afterwards.
 ///
 /// Note for callers that start after 0: the first frame delivered is the one on screen at `start`,
 /// stamped with `start` instead of its own presentation time. Later frames carry their true times.
-func makeFrameReader(_ source: VideoSource, from start: CMTime, to end: CMTime,
-                     decodedWidth: Int, decodedHeight: Int) throws -> FrameReader {
+func makeFrameReader(_ source: VideoSource, from start: CMTime, decodedWidth: Int, decodedHeight: Int) throws -> FrameReader {
   var settings: [String: Any] = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
   if decodedWidth != source.storedWidth || decodedHeight != source.storedHeight {
     settings[kCVPixelBufferWidthKey as String] = decodedWidth
@@ -117,7 +110,7 @@ func makeFrameReader(_ source: VideoSource, from start: CMTime, to end: CMTime,
   let output = AVAssetReaderTrackOutput(track: source.track, outputSettings: settings)
   output.alwaysCopiesSampleData = false
   reader.add(output)
-  reader.timeRange = CMTimeRange(start: start, end: end)
+  reader.timeRange = CMTimeRange(start: start, end: .positiveInfinity)
   guard reader.startReading() else {
     let reason = reader.error?.localizedDescription ?? "unknown error"
     throw ToolFailure(message: "cannot start reading \(source.path): \(reason)", code: ExitCode.media)

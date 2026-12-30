@@ -25,13 +25,11 @@ from typing import Dict, Iterator, List, Optional, Sequence, Tuple
 
 from .answers import BoardAnswer, Clock, LevelAnswer, load_answers
 from .edges import LEGEND, Strip, chosen_edges, edge_strips, inside, unseen_edges
-from .framecmd import parse_box
 from .media import grab
 from .model import Box, ScanData, VideoInfo
 from .sheets import BACKGROUND, JPEG_QUALITY, LABEL_COLOR
-from .stretch import (Stretch, check_recordings, chosen_stretches, command, read_text_of,
-                      recording_path, seconds, typed_moment)
-from .textline import text_changes  # noqa: F401  (`gamedecon text` looks for it here)
+from .stretch import (Stretch, check_recordings, chosen_stretches, command, parse_box,
+                      read_text_of, recording_path, seconds, typed_moment)
 from .tools import read_json_lines
 
 LOOKED_NAME = "looked.jsonl"
@@ -59,7 +57,6 @@ GRAB_JUMPS_MS = 5000          # but grab decodes everything between two moments 
 JUMP_S = 0.16                 # measured on phone recordings (M4): one jump, and
 DECODE_S = 0.15               # decoding one second of the recording
 LONG_S = 20                   # from here on say how long the sheets will take
-FALLBACK_SIZE = (1080, 2340)  # recordings read by GameDecon 0.1 do not say their size
 
 
 # --- What to show -------------------------------------------------------------------------
@@ -75,9 +72,7 @@ class Tiles:
 
 def frame_size(video: VideoInfo) -> Tuple[int, int]:
     """Width and height of the recording in pixels."""
-    if video.native_width and video.native_height:
-        return video.native_width, video.native_height
-    return FALLBACK_SIZE
+    return video.native_width, video.native_height
 
 
 def fitting(width: int, shape: float) -> Tiles:

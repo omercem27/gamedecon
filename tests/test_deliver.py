@@ -1,18 +1,13 @@
 """answers.json -> workbook: what `gamedecon build` makes of the agent's answers, from
 synthetic text (no video needed)."""
-import csv
-import json
 import os
-import shutil
-import tempfile
 import unittest
-from types import SimpleNamespace
 from unittest import mock
 
-from helpers import write_ocr
+from helpers import BuiltFolder
 
 from gamedecon.answers import AnswersError
-from gamedecon.deliver import deliver
+from gamedecon.check import Asked
 
 try:
     import openpyxl
@@ -28,31 +23,10 @@ def level(number, start, end, result="win", **more):
     return dict({"level": number, "start_s": start, "end_s": end, "result": result}, **more)
 
 
-class DeliverTest(unittest.TestCase):
+class DeliverTest(BuiltFolder):
     def setUp(self):
-        self.folder = tempfile.mkdtemp(prefix="gamedecon-deliver-")
-        self.out = os.path.join(self.folder, "out")
-        os.makedirs(self.out)
-        write_ocr(SESSION, os.path.join(self.out, "ocr.jsonl"))
-        self.said = []
-
-    def tearDown(self):
-        shutil.rmtree(self.folder)
-
-    def build(self, **answers):
-        self.said = []
-        path = os.path.join(self.folder, "answers.json")
-        with open(path, "w", encoding="utf-8") as handle:
-            json.dump(answers, handle)
-        return deliver(self.out, path, "Ann Example", clips="none", say=self.said.append)
-
-    def table(self, name):
-        with open(os.path.join(self.out, name), encoding="utf-8") as handle:
-            return list(csv.DictReader(handle))
-
-    def text(self, name):
-        with open(os.path.join(self.out, name), encoding="utf-8") as handle:
-            return handle.read()
+        super().setUp()
+        self.record(*SESSION)
 
     # Tries and levels.
 
@@ -379,7 +353,7 @@ class DeliverTest(unittest.TestCase):
         self.assertIn("marked as not sure: cut off", rows[3]["Notes"])
         self.assertEqual(self.table("attempts.csv")[3]["confidence"], "low")
 
-    @mock.patch("gamedecon.deliver.questions", return_value=[])
+    @mock.patch("gamedecon.deliver.findings", return_value=[])
     def test_blockers_and_pieces_without_a_grid_are_counted(self, _questions):
         self.build(
             levels=[level(1, 0, 5, board={"at_s": 1, "colors": 4, "objects": 30, "empty": 2,
@@ -471,50 +445,28 @@ class DeliverTest(unittest.TestCase):
         self.build(levels=[level(3, 0, 20), level(4, 10, 30)])
         kinds = [row["kind"] for row in self.table("coverage.csv")]
         self.assertIn("question_open", kinds)
-        self.assertNotIn("answers_unchecked", kinds)
         self.assertTrue(any("ATTENTION" in line for line in self.said))
 
-    def _check_result(self, **groups):
-        """The answers of the last build, as judged by check afterwards."""
-        path = os.path.join(self.out, "check.json")
-        with open(path, "w", encoding="utf-8") as handle:
-            json.dump(groups, handle)
-        later = os.path.getmtime(os.path.join(self.folder, "answers.json")) + 100
-        os.utime(path, (later, later))
-
-    @mock.patch("gamedecon.deliver.importlib.util.find_spec", return_value=None)
-    def test_without_check_its_last_result_counts_unless_the_answers_are_newer(self, _spec):
+    def test_open_questions_are_said_loudly_and_settled_ones_listed(self):
+        found = [Asked("w1", "It cannot be.", "problem", "", "v2", 3000),
+                 Asked("s1", "Is it?", "info", "it is", "v1", 4000),
+                 Asked("s2", "Is that?", "info", "yes", "", 0)]
         answers = {"levels": [level(1, 0, 5)], "settled": [{"id": "old", "why": "seen"}]}
-        self.build(**answers)
-        self.assertIn("ATTENTION: The answers were not checked", self.said[-1])
-        self._check_result(
-            wrong=[{"id": "w1", "text": "It cannot be.", "video": "v2", "start_s": 3}],
-            settled=[{"id": "s1", "text": "Is it?", "video": "v1", "start_s": 4, "why": "it is"}])
-        self.build(**answers)
-        self.assertIn("ATTENTION: 1 question of `gamedecon check` is still open", self.said[-1])
-        rows = [(row["kind"], row["severity"], row["frame"], row["detail"])
-                for row in self.table("coverage.csv") if row["kind"].startswith("question")]
-        self.assertEqual(sorted(rows), [
-            ("question_open", "problem", "v2_00003000.jpg", "It cannot be. (w1)"),
-            ("question_settled", "info", "",
-             'Question "old", no longer asked. Settled: seen'),
-            ("question_settled", "info", "v1_00004000.jpg", "Is it? (s1) Settled: it is")])
-
-    def test_check_is_asked_and_its_open_questions_are_said_loudly(self):
-        found = [SimpleNamespace(id="a-1", kind="a", severity="problem", text="It cannot be.",
-                                 settled_why=""),
-                 SimpleNamespace(id="b-2", kind="b", severity="warning", text="Is it?",
-                                 settled_why="it is")]
-        check = SimpleNamespace(findings=lambda scan, answers, out_dir: found)
-        with mock.patch("gamedecon.deliver.importlib.util.find_spec"), \
-                mock.patch("gamedecon.deliver.importlib.import_module", return_value=check):
-            analysis = self.build(levels=[level(1, 0, 5)])
-            self.assertIn("ATTENTION: 1 question", self.said[-1])
-            self.assertEqual(analysis.coverage.stats["questions_settled"], 1)
+        with mock.patch("gamedecon.deliver.findings", return_value=found):
+            analysis = self.build(**answers)
+            self.assertIn("ATTENTION: 1 question of `gamedecon check` is still open", self.said[-1])
+            self.assertEqual(analysis.coverage.stats["questions_settled"], 3)
+            rows = [(row["kind"], row["severity"], row["frame"], row["detail"])
+                    for row in self.table("coverage.csv") if row["kind"].startswith("question")]
+            self.assertEqual(sorted(rows), [
+                ("question_open", "problem", "v2_00003000.jpg", "It cannot be. (w1)"),
+                ("question_settled", "info", "", "Is that? (s2) Settled: yes"),
+                ("question_settled", "info", "",
+                 'Question "old", no longer asked. Settled: seen'),
+                ("question_settled", "info", "v1_00004000.jpg", "Is it? (s1) Settled: it is")])
             found.pop(0)
-            self.build(levels=[level(1, 0, 5)])
+            self.build(**answers)
         self.assertFalse(any("ATTENTION" in line for line in self.said))
-        self.assertTrue(os.path.exists(os.path.join(self.out, "report.md")))
 
     def test_doubts_are_listed_with_their_notes(self):
         self.build(levels=[level(1, 0, 5, sure=False, note="the start is hidden")],
@@ -567,19 +519,6 @@ class DeliverTest(unittest.TestCase):
         self.assertIn('"unexplained" in the Screens sheet): v2 0:00.0 to 0:39.8, '
                       "v1 0:40.0 to 0:59.8, v1 0:05.0 to 0:10.0\n", report)
         self.assertEqual(sum("the map" in row["detail"] for row in self.table("coverage.csv")), 30)
-
-    def test_nothing_from_the_screen_is_quoted(self):
-        self.build(levels=[level(1, 0, 5)], currencies=[{"name": "coins"}])
-        names = [name for name in os.listdir(self.out)
-                 if name.endswith((".csv", ".md", ".json", ".html"))]
-        for name in names:
-            if name not in ("frames.csv",):      # the raw text, not for sharing (shown.py)
-                self.assertNotIn("private", self.text(name), name)
-        if openpyxl is not None:
-            book = openpyxl.load_workbook(os.path.join(self.out, "deconstruction.xlsx"))
-            for sheet in book:
-                for row in sheet.iter_rows(values_only=True):
-                    self.assertFalse(any("private" in str(value) for value in row), sheet.title)
 
     # The files.
 

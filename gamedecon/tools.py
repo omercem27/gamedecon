@@ -19,12 +19,11 @@ import os
 import shutil
 import signal
 import subprocess
-import sys
 import tempfile
 import threading
 import time
 from dataclasses import asdict, dataclass, field
-from typing import Callable, Dict, Iterator, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, Iterator, List, Sequence, Set, Tuple
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BIN = os.path.join(ROOT, "bin")
@@ -37,7 +36,6 @@ EXIT_OK = 0
 EXIT_USAGE = 1
 EXIT_SETTINGS_MISMATCH = 2
 EXIT_MEDIA = 3
-EXIT_NO_AUDIO = 4
 
 # A slice shorter than this is not worth its own process: starting one and loading the
 # recognition model takes 0.15-0.45 s (measured in the OCR probe).
@@ -119,7 +117,7 @@ def explain_failure(name: str, code: int, stderr: str) -> str:
     details = stderr.strip() or "(it printed nothing)"
     if code < 0:
         return "The %s tool crashed (signal %d). Its last words:\n%s" % (name, -code, details)
-    if code not in (EXIT_USAGE, EXIT_SETTINGS_MISMATCH, EXIT_MEDIA, EXIT_NO_AUDIO):
+    if code not in (EXIT_USAGE, EXIT_SETTINGS_MISMATCH, EXIT_MEDIA):
         return "The %s tool stopped unexpectedly (exit code %d):\n%s" % (name, code, details)
     return details
 
@@ -143,15 +141,11 @@ def run_tool(name: str, args: Sequence[str], allowed: Sequence[int] = (EXIT_OK,)
 
 @dataclass
 class ScanSettings:
-    """How text is read. The defaults are the complete baseline (see `gamedecon verify`)."""
+    """How text is read."""
     fps: float = 4.0
     width: int = 0
     lang: str = "en-US"
     fast: bool = False
-    regions_file: str = ""
-    skip_unchanged: bool = False
-    audit_ms: int = 2000
-    changes: float = 0.0
 
     def arguments(self) -> List[str]:
         """The scan command-line options for these settings."""
@@ -159,12 +153,6 @@ class ScanSettings:
                 "--lang", self.lang]
         if self.fast:
             args.append("--fast")
-        if self.regions_file:
-            args += ["--regions-file", self.regions_file]
-        if self.skip_unchanged:
-            args += ["--skip-unchanged", "--audit-ms", str(self.audit_ms)]
-        if self.changes:
-            args += ["--changes", _number_text(self.changes)]
         return args
 
 
@@ -259,45 +247,23 @@ def read_json_lines(path: str) -> List[Dict[str, object]]:
     return lines
 
 
-def done_videos(ocr_path: str) -> Dict[str, Dict[str, object]]:
-    """The videos whose scan is complete in ocr.jsonl, with their done lines."""
-    done = {}
-    for line in read_json_lines(ocr_path):
-        if "done" in line:
-            done[str(line["done"]["video"])] = line["done"]
-    return done
+def done_videos(ocr_path: str) -> Set[str]:
+    """The videos whose scan is complete in ocr.jsonl."""
+    return {line["done"]["video"] for line in read_json_lines(ocr_path)  # type: ignore[index]
+            if "done" in line}
 
 
-def merged_done(prefix: str, parts: Sequence[List[Dict[str, object]]]) -> Dict[str, object]:
-    """One done line for a whole video from the done lines of its slices."""
-    total: Dict[str, object] = {"video": prefix}
-    for key in ("lines", "read", "copied", "errors", "stored_frames", "ocr_calls"):
-        total[key] = sum(int(_done_of(lines).get(key, 0)) for lines in parts)
-    total["longest_hold_ms"] = max(int(_done_of(lines).get("longest_hold_ms", 0))
-                                   for lines in parts)
-    total["seconds"] = round(sum(float(_done_of(lines).get("seconds", 0.0)) for lines in parts), 1)
-    total["slices"] = len(parts)
-    return total
-
-
-def _done_of(lines: List[Dict[str, object]]) -> Dict[str, object]:
-    for line in lines:
-        if "done" in line:
-            return line["done"]  # type: ignore[return-value]
-    return {}
-
-
-def merge_parts(video: VideoScan, slices: Sequence[Slice], ocr_path: str) -> int:
+def merge_parts(video: VideoScan, slices: Sequence[Slice], ocr_path: str) -> None:
     """Append one finished video (header, every line in time order, done) to ocr.jsonl.
 
     The file is rewritten through a temporary copy, so a crash leaves either the old or the
-    new file, never half a video. Returns the number of frame lines added.
+    new file, never half a video.
     """
-    parts = [read_json_lines(item.part) for item in slices]
-    frames: List[Dict[str, object]] = []
-    for lines in parts:
-        frames += [line for line in lines if "f" in line]
-    new_lines = [{"scan": video.header}] + frames + [{"done": merged_done(video.prefix, parts)}]
+    lines = [line for item in slices for line in read_json_lines(item.part)]
+    frames = [line for line in lines if "f" in line]
+    count = sum(line["done"]["lines"] for line in lines if "done" in line)  # type: ignore[index]
+    new_lines = [{"scan": video.header}] + frames + [
+        {"done": {"video": video.prefix, "lines": count}}]
     temporary = ocr_path + ".tmp"
     with open(temporary, "w", encoding="utf-8") as handle:
         if os.path.exists(ocr_path):
@@ -310,7 +276,6 @@ def merge_parts(video: VideoScan, slices: Sequence[Slice], ocr_path: str) -> int
         os.remove(item.part)
         if os.path.exists(item.part + ".log"):
             os.remove(item.part + ".log")
-    return len(frames)
 
 
 def part_is_done(item: Slice) -> bool:
@@ -388,6 +353,11 @@ def _check_plan(parts_dir: str, plan: Dict[str, object], say: Callable[[str], No
     if os.path.exists(plan_path):
         with open(plan_path, encoding="utf-8") as handle:
             old = json.load(handle)
+        # A plan of 0.3 also holds settings that are gone. run.json was checked before this: they
+        # were at their default, so its slices are as good as new ones.
+        known = plan["settings"]
+        old["settings"] = {name: value for name, value in old.get("settings", {}).items()
+                           if name in known}
         if old != plan:
             say("The earlier, unfinished scan was cut into different slices; "
                 "starting those slices again.")
@@ -526,15 +496,3 @@ def _scan_videos(videos: Sequence[Tuple[str, str]], out_dir: str, settings: Scan
     if not os.listdir(parts_dir):
         os.rmdir(parts_dir)
     return True
-
-
-def _main(argv: Sequence[str]) -> None:
-    """`python3 -m gamedecon.tools build` builds every tool (used by the Makefile's checks)."""
-    if list(argv) == ["build"]:
-        for name in sorted(os.listdir(SWIFT)):
-            if os.path.exists(os.path.join(SWIFT, name, "main.swift")):
-                build_tool(name)
-
-
-if __name__ == "__main__":
-    _main(sys.argv[1:])

@@ -1,6 +1,6 @@
 // Writing JSON Lines.
 //
-// The tools write their own JSON text instead of using JSONSerialization for two reasons: keys keep
+// scan writes its own JSON text instead of using JSONSerialization for two reasons: keys keep
 // the order they are given in (a header line reads the same in every file), and numbers are written
 // with a fixed number of decimals (0.037, not 0.036999999999999998).
 import Foundation
@@ -11,9 +11,6 @@ indirect enum JSONValue {
   case integer(Int)
   /// A number with at most `decimals` decimals; trailing zeros are dropped (0.5, 4, 0.037).
   case number(Double, decimals: Int)
-  /// Like `number`, but always written with a decimal point (30.0), so readers see a float.
-  case float(Double, decimals: Int)
-  case bool(Bool)
   case array([JSONValue])
   case object([(String, JSONValue)])
 
@@ -26,11 +23,6 @@ indirect enum JSONValue {
       return String(value)
     case .number(let value, let decimals):
       return fixedDecimal(value, decimals: decimals)
-    case .float(let value, let decimals):
-      let digits = fixedDecimal(value, decimals: decimals)
-      return digits.contains(".") ? digits : digits + ".0"
-    case .bool(let value):
-      return value ? "true" : "false"
     case .array(let items):
       return "[" + items.map { $0.text }.joined(separator: ", ") + "]"
     case .object(let members):

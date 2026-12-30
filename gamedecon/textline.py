@@ -29,11 +29,10 @@ from difflib import SequenceMatcher
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 from .answers import Answers, AnswersError, load_answers
-from .framecmd import parse_box
 from .model import Frame, ScanData
 from .numbers import fold_cyrillic_lookalikes, parse_timer
 from .signs import AD_WORDS, LEVEL_WORDS, fold, number_of
-from .stretch import (Stretch, chosen_stretches, command, frames_of, read_text_of, seconds,
+from .stretch import (Stretch, chosen_stretches, command, frames_of, parse_box, read_text_of, seconds,
                       without_addresses)
 
 LEAST_CONFIDENCE = 0.5

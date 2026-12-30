@@ -1,2 +1,2 @@
-"""GameDecon: turn mobile game screen recordings into a timeline of screens and level attempts."""
-__version__ = "0.3.0"
+"""GameDecon: turn screen recordings of mobile games into a deconstruction workbook."""
+__version__ = "0.4.0"

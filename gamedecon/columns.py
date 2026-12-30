@@ -6,8 +6,9 @@ show different numbers. Every row that describes something that happened carries
 the time in that video, the time in the whole session and the frame name, so any number can
 be traced back to the exact frame it came from.
 
-A fact that was looked for but could not be determined is written as "unknown"; a fact that
-does not apply (no timer in this game, no sound) is left empty.
+A fact that the answers give for other tries but not for this one is written as "unknown"; a fact
+that does not apply (no timer in this game) is left empty. Some columns are the same in every row
+or always empty: the owner's own sheets and scripts count on the columns staying as they are.
 """
 from collections import OrderedDict
 from typing import Dict, List, Optional, Sequence, Tuple
@@ -15,7 +16,6 @@ from typing import Dict, List, Optional, Sequence, Tuple
 from .data import timecode
 from .model import (Analysis, Attempt, BoardLayout, CounterEvent, CoverageItem, Cycle, FrameRef,
                     LevelRow, MetricColumn)
-from .shown import counter_text
 
 Table = Tuple[List[str], List[List[object]]]
 UNKNOWN = "unknown"
@@ -55,14 +55,9 @@ def frames_table(analysis: Analysis) -> Table:
                "observed_level", "level", "text", "problems"]
     rows = []
     for frame in analysis.frames:
-        problems = []
-        if frame.error:
-            problems.append(frame.error)
-        if frame.audit_mismatches:
-            problems.append("audit mismatch in " + ", ".join(frame.audit_mismatches))
         rows.append([frame.video, frame.ms, timecode(frame.ms), timecode(frame.session_ms),
-                     frame.file, frame.observed_screen, frame.screen, frame.observed_level,
-                     frame.level, " | ".join(text.s for text in frame.texts), "; ".join(problems)])
+                     frame.file, "", frame.screen, None, frame.level,
+                     " | ".join(text.s for text in frame.texts), frame.error])
     return headers, rows
 
 
@@ -73,8 +68,7 @@ def screens_table(analysis: Analysis) -> Table:
     for run in analysis.timeline.runs:
         rows.append([run.start.video, _time(run.start), _time(run.end), run.end.video,
                      _session(run.start), _session(run.end), _seconds(run.duration_ms),
-                     run.frames, run.screen, run.role, run.level, run.inferred_frames,
-                     run.start.file])
+                     run.frames, run.screen, run.role, run.level, 0, run.start.file])
     return headers, rows
 
 
@@ -103,26 +97,22 @@ def _boosters_text(attempt: Attempt) -> str:
 
 def _layout_values(layout: Optional[BoardLayout], has_board: bool) -> List[object]:
     """grid, color_count, colors, blocker_counts, object_count, empty_cells."""
-    if layout is None or layout.rows == 0:
-        filler = UNKNOWN if has_board else ""
-        return [filler] * 6
-    colors = "; ".join("%s=%d" % item for item in sorted(layout.color_counts.items()))
+    if layout is None:
+        return [UNKNOWN if has_board else ""] * 6
     blockers = "; ".join("%s=%d" % item for item in sorted(layout.blocker_counts.items()))
-    return [layout.size(), layout.color_count(), colors, blockers,
-            layout.object_count, layout.empty_cells]
+    return [layout.size(), layout.colors, "", blockers, layout.object_count, layout.empty_cells]
 
 
 def attempt_row(attempt: Attempt, has_timer: bool, has_board: bool) -> List[object]:
-    """One row of attempts.csv (the first nine columns keep their 0.1.0 meaning)."""
+    """One row of attempts.csv."""
     timer_missing = UNKNOWN if has_timer else None
     blockers: object = ", ".join(attempt.blockers) if attempt.blockers is not None else \
         (UNKNOWN if has_board else "")
     layout = attempt.layout
-    audio = "" if attempt.audio_confirmed is None else ("yes" if attempt.audio_confirmed else "no")
     return [
         attempt.index, attempt.start.video, attempt.level, attempt.try_number,
         _time(attempt.start), _time(attempt.end), _seconds(attempt.play_ms), attempt.segments,
-        attempt.result, attempt.level_source, attempt.end.video, _session(attempt.start),
+        attempt.result, "answered", attempt.end.video, _session(attempt.start),
         _session(attempt.end), _seconds(attempt.total_ms), _time(attempt.result_frame),
         _video(attempt.result_frame), attempt.end_reason, attempt.continues,
         attempt.difficulty or UNKNOWN,
@@ -130,25 +120,22 @@ def attempt_row(attempt: Attempt, has_timer: bool, has_board: bool) -> List[obje
         _number(attempt.timer_end) if attempt.timer_end is not None else timer_missing,
         _boosters_text(attempt), blockers,
     ] + _layout_values(layout, has_board) + [
-        attempt.cleared_cells if attempt.cleared_cells is not None else
-        (UNKNOWN if has_board else ""),
-        audio, attempt.confidence, "; ".join(attempt.problems),
+        UNKNOWN if has_board else "", "", attempt.confidence, "; ".join(attempt.problems),
         attempt.start.file, _file(attempt.result_frame),
-        _file(attempt.evidence.get("timer_start")), _file(attempt.evidence.get("timer_end")),
-        _file(attempt.evidence.get("difficulty")),
+        attempt.start.file if attempt.timer_start is not None else "",
+        attempt.end.file if attempt.timer_end is not None else "", "",
         layout.frame.file if layout is not None else "",
-        layout.image if layout is not None else "",
-        layout.schematic if layout is not None else "", attempt.clip,
+        layout.image if layout is not None else "", "", attempt.clip,
     ]
 
 
-def _answered_columns(attempts: Sequence[Attempt]) -> List[Tuple[str, List[object]]]:
-    """What answers.json says about a try and the columns above have no place for, as
-    (header, one value per attempt); only columns that hold a value."""
+def _further_columns(attempts: Sequence[Attempt]) -> List[Tuple[str, List[object]]]:
+    """What else the answers say about a try, as (header, one value per attempt); only columns
+    that hold a value."""
     columns: List[Tuple[str, List[object]]] = [
         ("shown_as", [a.label or None for a in attempts]),
-        ("moves_start", [_number(a.counters_start.get("moves")) for a in attempts]),
-        ("moves_left", [_number(a.counters_end.get("moves")) for a in attempts]),
+        ("moves_start", [_number(a.moves_start) for a in attempts]),
+        ("moves_left", [_number(a.moves_left) for a in attempts]),
         ("missing_cells", [a.layout.missing_cells if a.layout else None for a in attempts])]
     for name in OrderedDict.fromkeys(name for attempt in attempts for name in attempt.reward):
         columns.append(("reward: " + name, [_number(a.reward.get(name)) for a in attempts]))
@@ -170,30 +157,24 @@ def attempts_table(analysis: Analysis, has_timer: bool, has_board: bool) -> Tabl
     attempts = analysis.timeline.attempts
     headers = list(ATTEMPT_HEADERS)
     rows = [attempt_row(attempt, has_timer, has_board) for attempt in attempts]
-    if analysis.answered:
-        for header, values in _answered_columns(attempts):
-            headers.append(header)
-            rows = [row + [value] for row, value in zip(rows, values)]
+    for header, values in _further_columns(attempts):
+        headers.append(header)
+        rows = [row + [value] for row, value in zip(rows, values)]
     return with_games((headers, rows), [attempt.game for attempt in attempts])
 
 
 # --- counters, economy --------------------------------------------------------------------
 
 def counters_table(analysis: Analysis) -> Table:
-    """Every reading of every counter. `raw_text` leaves out words that are no part of a number
-    (a notification over the counter); frames.csv has the whole text."""
+    """Every balance of every currency that the answers name."""
     headers = ["counter", "video", "ms", "time", "session_time", "frame", "raw_text",
                "raw_value", "value", "status"]
     rows = []
     for name, series in analysis.readings.items():
         for reading in series:
-            if reading.status in ("hidden", "missing") and not reading.raw_text:
-                continue
-            frame = reading.frame
+            frame, value = reading.frame, _number(reading.value)
             rows.append([name, frame.video, frame.ms, timecode(frame.ms),
-                         timecode(frame.session_ms), frame.file,
-                         counter_text(reading.raw_text, reading.raw_value),
-                         _number(reading.raw_value), _number(reading.value), reading.status])
+                         timecode(frame.session_ms), frame.file, "", value, value, "ok"])
     return headers, rows
 
 
@@ -204,10 +185,9 @@ ECONOMY_HEADERS = ["counter", "video", "time", "session_time", "frame", "settled
 
 
 def economy_row(event: CounterEvent) -> List[object]:
-    return [event.counter, event.frame.video, timecode(event.frame.ms),
-            timecode(event.frame.session_ms), event.frame.file, event.settled.video,
-            timecode(event.settled.ms), event.settled.file, _file(event.previous),
-            _seconds(event.hidden_ms), _number(event.delta), _number(event.before),
+    video, time, file = event.frame.video, timecode(event.frame.ms), event.frame.file
+    return [event.counter, video, time, timecode(event.frame.session_ms), file, video, time, file,
+            "", 0.0, _number(event.delta), _number(event.before),
             _number(event.after), _number(event.after), event.screen, event.level,
             event.attempt_index, event.label, event.confidence, "; ".join(event.problems)]
 
@@ -217,7 +197,6 @@ def economy_table(analysis: Analysis) -> Table:
     rows = [economy_row(event) for event in analysis.events]
     if any(totals.earned_by_source is not None or totals.spent_by_source is not None
            for totals in analysis.summary.economy):
-        # Only when a source was named: by a "reward" popup of the rules, or in the answers.
         headers.append("source")
         rows = [row + [event.source] for row, event in zip(rows, analysis.events)]
     return with_games((headers, rows), [event.game for event in analysis.events])
@@ -276,7 +255,7 @@ COVERAGE_HEADERS = ["kind", "severity", "video", "time", "session_time", "frame"
 def coverage_row(item: CoverageItem) -> List[object]:
     return [item.kind, item.severity, _video(item.frame), _time(item.frame),
             _session(item.frame), _file(item.frame), _video(item.end), _time(item.end),
-            item.count, item.level, item.attempt_index, item.detail]
+            1, item.level, item.attempt_index, item.detail]
 
 
 def coverage_table(analysis: Analysis) -> Table:

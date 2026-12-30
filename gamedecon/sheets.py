@@ -2,13 +2,12 @@
 
 A contact sheet is the quickest way to check an attempt against the video: each thumbnail
 shows the video and the time it was taken at, so the owner can compare it with the Attempts
-sheet. Needs Pillow; without it no sheets are made (and the pipeline says so).
+sheet. Needs Pillow; without it no sheets are made (and the build says so).
 """
 import os
 from typing import Dict, List, Sequence
 
 from .data import timecode
-from .features import file_safe
 from .model import Attempt, Frame
 
 PER_SHEET = 12            # thumbnails per attempt
@@ -22,12 +21,16 @@ LABEL_MARGIN = 4
 JPEG_QUALITY = 85
 
 
+def file_safe(name: str) -> str:
+    """A name as part of a file name: ASCII letters, digits and underscores only."""
+    return "".join(character if character.isascii() and character.isalnum() else "_"
+                   for character in name).lower()
+
+
 def sheet_frames(attempt: Attempt, frames: Sequence[Frame]) -> List[Frame]:
     """Evenly spaced frames from the start of the attempt to its result screen."""
-    last = attempt.result_frame or attempt.end
-    parts = attempt.shown or [(attempt.start.session_ms, last.session_ms)]
     inside = [frame for frame in frames
-              if any(start <= frame.session_ms <= end for start, end in parts)]
+              if any(start <= frame.session_ms <= end for start, end in attempt.shown)]
     if len(inside) <= PER_SHEET:
         return inside
     step = (len(inside) - 1) / float(PER_SHEET - 1)

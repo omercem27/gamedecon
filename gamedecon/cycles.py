@@ -2,21 +2,16 @@
 
 A levelled game has attempts. A rewarded app or an idle game has none, but its balance runs
 up and is taken away again (turned into cash, a prestige), and that stretch is the unit its
-numbers are compared by. The rules say so: `"level": {"none": true}` and `reset_screens` on a
-currency. Every such currency splits the session at its own resets.
+numbers are compared by. Every currency that is reset splits the session at its own resets.
 """
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Sequence
 
-from .counters import VALUE_STATUSES
 from .economy import NOT_EARNED_OR_SPENT
 from .model import CounterEvent, CounterReading, Cycle, Frame, Timeline
-from .rules import Rules
-from .summary import ad_view_starts
 
-
-# How long after a reset, while its screen still shows, another currency may rise and still be
-# what the reset was exchanged for.
+# How long after a reset another currency may rise and still be what the reset was exchanged for;
+# falls of the balance this close together, without a rise in between, are one reset.
 EXCHANGE_MS = 5000
 
 
@@ -29,28 +24,11 @@ class _Split:
     paid_until: int                    # up to here other currencies pay for the old cycle
 
 
-def _reset_screen_ms(event: CounterEvent, frames: Sequence[Frame], screens: Sequence[str]) -> int:
-    """Until when the reset screen a reset was seen on goes on showing (session time)."""
-    moment = event.frame.session_ms
-    for frame in frames:
-        if frame.session_ms > moment:
-            if frame.screen not in screens or frame.video != event.frame.video:
-                break
-            moment = frame.session_ms
-    return moment
-
-
-def _splits(name: str, events: Sequence[CounterEvent], frames: Sequence[Frame], rules: Rules
-            ) -> List[_Split]:
-    """Where the new cycles of the currency start.
+def _splits(events: Sequence[CounterEvent], frames: Sequence[Frame]) -> List[_Split]:
+    """Where the new cycles of a currency start, from its own events.
 
     A balance that is lower in the next recording file was reset in between, unseen: the new
-    cycle then starts with that file. A balance that falls in steps on one visit to the reset
-    screen, with no rise in between, was reset once."""
-    file_starts: Dict[str, int] = {}
-    for frame in frames:
-        file_starts.setdefault(frame.video, frame.session_ms)
-    screens = rules.resets_of(name)
+    cycle then starts with that file."""
     splits: List[_Split] = []
     counting_down_until = -1           # a reset up to here is a step of the one before it
 
@@ -60,29 +38,23 @@ def _splits(name: str, events: Sequence[CounterEvent], frames: Sequence[Frame], 
         splits.append(_Split(moment, event, event, moment - 1))
 
     for event in events:
-        if event.counter != name:
-            continue
         moment = event.frame.session_ms
         if event.delta >= 0:
             counting_down_until = -1
         elif event.label == "between_recordings":
-            start = file_starts[event.frame.video]
-            add(start, event)
+            add(next(frame.session_ms for frame in frames if frame.video == event.frame.video), event)
             counting_down_until = -1
         elif event.label == "reset":
-            shows_until = _reset_screen_ms(event, frames, screens)
             if moment > counting_down_until:
                 add(moment, event)
             splits[-1].last = event
-            splits[-1].paid_until = max(moment + rules.settle_ms,
-                                        min(shows_until, moment + EXCHANGE_MS))
-            counting_down_until = max(shows_until, moment + rules.settle_ms)
+            splits[-1].paid_until = counting_down_until = moment + EXCHANGE_MS
     return splits
 
 
 def _cycle(name: str, number: int, frames: Sequence[Frame], readings: Sequence[CounterReading],
            opening: Optional[_Split], closing: Optional[_Split], ads: Sequence[int],
-           events: Sequence[CounterEvent], currencies: Sequence[str], rules: Rules) -> Cycle:
+           events: Sequence[CounterEvent], currencies: Sequence[str], roles: Dict[str, str]) -> Cycle:
     first, last = frames[0], frames[-1]
     opened = opening.last if opening is not None else None
     closed = closing.first if closing is not None else None
@@ -101,11 +73,9 @@ def _cycle(name: str, number: int, frames: Sequence[Frame], readings: Sequence[C
 
     seconds: Dict[str, float] = {}
     for frame in frames:
-        role = rules.role_of(frame.screen)
+        role = roles.get(frame.screen, "other")
         seconds[role] = seconds.get(role, 0.0) + frame.duration_ms / 1000.0
-    values = [reading.value for reading in readings
-              if reading.status in VALUE_STATUSES and reading.value is not None
-              and inside(reading.frame.session_ms)]
+    values = [reading.value for reading in readings if inside(reading.frame.session_ms)]
     start = opened.after if opened is not None else values[0] if values else None
     end = closed.before if closed is not None else values[-1] if values else None
     # A cycle was recorded from its beginning when the reset before it was, or when its
@@ -131,27 +101,26 @@ def _cycle(name: str, number: int, frames: Sequence[Frame], readings: Sequence[C
 
 def reset_cycles(frames: Sequence[Frame], timeline: Timeline,
                  readings: Dict[str, List[CounterReading]], events: Sequence[CounterEvent],
-                 rules: Rules, ads: Optional[Sequence[int]] = None) -> Optional[List[Cycle]]:
-    """The cycles of every currency that has reset screens, or None when the game has levels
-    or no such currency. Two counters for one balance each give their own cycles. `ads`: when
-    the ads started (session ms), when somebody counted them; else the ad screens tell."""
-    currencies = [rule.name for rule in rules.counters if rule.kind == "currency"]
-    resettable = [name for name in currencies if rules.resets_of(name)]
-    if not rules.level.none or not resettable:
+                 ads: Sequence[int]) -> Optional[List[Cycle]]:
+    """The cycles of every currency that was reset, or None when the game has levels or nothing
+    was reset. `readings` has every currency; `ads`: when the ads started (session ms)."""
+    resettable = [name for name in readings
+                  if any(event.counter == name and event.label == "reset" for event in events)]
+    if timeline.attempts or not resettable:
         return None
-    if ads is None:
-        ads = [run.start.session_ms for run in ad_view_starts(timeline, rules.default)]
+    roles = {run.screen: run.role for run in timeline.runs}
     cycles = []
     for name in resettable:
         opening: Optional[_Split] = None
         begin = number = 0
-        for closing in [*_splits(name, events, frames, rules), None]:
+        mine = [event for event in events if event.counter == name]
+        for closing in [*_splits(mine, frames), None]:
             end = len(frames) if closing is None else next(
                 index for index, frame in enumerate(frames)
                 if frame.session_ms >= closing.moment)
             if end > begin:
                 number += 1
-                cycles.append(_cycle(name, number, frames[begin:end], readings.get(name, []),
-                                     opening, closing, ads, events, currencies, rules))
+                cycles.append(_cycle(name, number, frames[begin:end], readings[name],
+                                     opening, closing, ads, events, list(readings), roles))
             opening, begin = closing, end
     return cycles

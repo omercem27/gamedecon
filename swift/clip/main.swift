@@ -1,7 +1,6 @@
 // clip: cut short clips out of recordings without re-encoding them.
 //
-// usage: clip <out.mp4> --segment <video>:<start_ms>:<end_ms> [--segment ...]
-//        clip --list FILE
+// usage: clip --list FILE
 //
 // A clip is one or more segments joined in order (an attempt can start in one recording file and
 // end in the next). The list file has one clip per line:
@@ -19,14 +18,14 @@
 // Clips that already exist are kept. Each clip is written to a temporary file and renamed. A
 // missing source or a start past the end fails that clip (no file is left behind) and the exit code
 // is 3 after the remaining clips are done. An end past the end of the video is cut to the video's
-// length and reported. For every clip written, one line "<out>\t<duration_ms>\t<bytes>" is printed.
+// length.
 import Foundation
 import AVFoundation
 
 let clipSpec = CommandLineSpec(
-  usage: "clip <out.mp4> --segment <video>:<start_ms>:<end_ms> [--segment ...]  |  clip --list FILE",
-  positionalCount: 0...1,
-  valueOptions: ["segment", "list"],
+  usage: "clip --list FILE",
+  positionalCount: 0,
+  valueOptions: ["list"],
   flags: [])
 
 struct Segment {
@@ -66,34 +65,21 @@ func parseRequest(output: String, segmentTexts: [String], parsed: ParsedArgument
 
 func parseClipRequests(_ arguments: [String]) throws -> [ClipRequest] {
   let parsed = try parseCommandLine(arguments, spec: clipSpec)
-  if let listPath = parsed.string("list") {
-    guard parsed.positional.isEmpty, parsed.strings("segment").isEmpty else {
-      throw parsed.usageError("use either --list or an output file with --segment, not both")
-    }
-    guard let content = try? String(contentsOfFile: listPath, encoding: .utf8) else {
-      throw parsed.usageError("cannot read the list file \(listPath)")
-    }
-    var requests: [ClipRequest] = []
-    for line in content.split(whereSeparator: { $0.isNewline }) where !line.trimmingCharacters(in: .whitespaces).isEmpty {
-      let fields = line.split(separator: "\t").map(String.init)
-      requests.append(try parseRequest(output: fields[0], segmentTexts: Array(fields.dropFirst()), parsed: parsed))
-    }
-    return requests
+  guard let listPath = parsed.string("list") else { throw parsed.usageError("give the clips to cut with --list") }
+  guard let content = try? String(contentsOfFile: listPath, encoding: .utf8) else {
+    throw parsed.usageError("cannot read the list file \(listPath)")
   }
-  guard parsed.positional.count == 1 else { throw parsed.usageError("give the output file, or --list FILE") }
-  return [try parseRequest(output: parsed.positional[0], segmentTexts: parsed.strings("segment"), parsed: parsed)]
+  return try content.split(whereSeparator: { $0.isNewline }).map { line in
+    let fields = line.split(separator: "\t").map(String.init)
+    return try parseRequest(output: fields[0], segmentTexts: Array(fields.dropFirst()), parsed: parsed)
+  }
 }
 
 // MARK: - Building one clip
 
-/// A cut time for a frame name's milliseconds (the shared frame time rule).
-func cutTime(_ milliseconds: Int) -> CMTime {
-  return frameRequestTime(milliseconds: milliseconds)
-}
-
 /// Adds one segment to the composition at `cursor` and returns the length that was added.
 func appendSegment(_ segment: Segment, to composition: AVMutableComposition, at cursor: CMTime,
-                   tracks: inout [AVMediaType: AVMutableCompositionTrack], notes: inout [String]) async throws -> CMTime {
+                   tracks: inout [AVMediaType: AVMutableCompositionTrack]) async throws -> CMTime {
   let asset = try openAsset(path: segment.path)
   let duration: CMTime
   do {
@@ -106,12 +92,8 @@ func appendSegment(_ segment: Segment, to composition: AVMutableComposition, at 
     throw ToolFailure(message: "the segment starts at \(segment.startMilliseconds) ms, after the end of " +
                       "\(segment.path) (\(durationMilliseconds) ms)", code: ExitCode.media)
   }
-  var end = cutTime(segment.endMilliseconds)
-  if end > duration {
-    end = duration
-    notes.append("shortened to the end of \(segment.path) at \(durationMilliseconds) ms")
-  }
-  let range = CMTimeRange(start: cutTime(segment.startMilliseconds), end: end)
+  let range = CMTimeRange(start: frameRequestTime(milliseconds: segment.startMilliseconds),
+                          end: min(frameRequestTime(milliseconds: segment.endMilliseconds), duration))
   for mediaType in [AVMediaType.video, AVMediaType.audio] {
     guard let source = try await asset.loadTracks(withMediaType: mediaType).first else { continue }
     if tracks[mediaType] == nil {
@@ -138,10 +120,9 @@ func makeClip(_ request: ClipRequest) async throws {
   try FileManager.default.createDirectory(at: output.deletingLastPathComponent(), withIntermediateDirectories: true)
   let composition = AVMutableComposition()
   var tracks: [AVMediaType: AVMutableCompositionTrack] = [:]
-  var notes: [String] = []
   var cursor = CMTime.zero
   for segment in request.segments {
-    cursor = cursor + (try await appendSegment(segment, to: composition, at: cursor, tracks: &tracks, notes: &notes))
+    cursor = cursor + (try await appendSegment(segment, to: composition, at: cursor, tracks: &tracks))
   }
   guard let session = AVAssetExportSession(asset: composition, presetName: AVAssetExportPresetPassthrough) else {
     throw ToolFailure(message: "passthrough export is not available for \(output.lastPathComponent)", code: ExitCode.media)
@@ -155,9 +136,6 @@ func makeClip(_ request: ClipRequest) async throws {
     throw ToolFailure(message: "cannot write \(output.path): \(error.localizedDescription)", code: ExitCode.media)
   }
   try moveIntoPlace(temporary: temporary, final: output)
-  let bytes = (try? FileManager.default.attributesOfItem(atPath: output.path)[.size] as? Int) ?? 0
-  print("\(output.path)\t\(frameMilliseconds(cursor))\t\(bytes)")
-  for note in notes { print("\(output.path): \(note)") }
 }
 
 // MARK: - Entry point

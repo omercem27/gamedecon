@@ -12,9 +12,8 @@ from gamedecon.answers import _KEYS, AD_KINDS, BREAK_KINDS, LEVEL_RESULTS, WHY, 
 from gamedecon.cli import build_parser
 from helpers import ROOT, load_script
 
-SKILLS = os.path.join(".claude", "skills")
-SKILL = os.path.join(SKILLS, "gamedecon", "SKILL.md")
-RULES_SKILL = os.path.join(SKILLS, "gamedecon-rules", "SKILL.md")
+SKILL = os.path.join(".claude", "skills", "gamedecon", "SKILL.md")
+HANDOVER = os.path.join("docs", "HANDOVER.md")
 ANSWERS = os.path.join("docs", "ANSWERS.md")
 
 
@@ -29,10 +28,6 @@ def shell_lines(text):
         for line in block.splitlines():
             if line.startswith("python3 -m gamedecon "):
                 yield line
-
-
-def front_matter(text):
-    return dict(line.split(": ", 1) for line in text.split("---\n")[1].strip().splitlines())
 
 
 class AnswersContract(unittest.TestCase):
@@ -53,29 +48,26 @@ class AnswersContract(unittest.TestCase):
 
 
 class Instructions(unittest.TestCase):
-    def test_every_command_in_the_documents_exists(self):
-        for name in (SKILL, RULES_SKILL, "README.md"):
-            lines = list(shell_lines(read(name)))
-            self.assertTrue(lines, name)
-            for line in lines:
-                words = shlex.split(re.sub(r"\[(\S+) \.\.\.\]", r"\1", line), comments=True)
-                with self.subTest(document=name, line=line):
-                    try:
-                        with contextlib.redirect_stderr(io.StringIO()) as complaint:
-                            build_parser().parse_args(words[3:])
-                    except SystemExit:
-                        self.fail(complaint.getvalue())
+    def test_every_command_in_the_skill_exists(self):
+        lines = list(shell_lines(read(SKILL)))
+        self.assertGreater(len(lines), 10)
+        for line in lines:
+            words = shlex.split(re.sub(r"\[(\S+) \.\.\.\]", r"\1", line), comments=True)
+            with self.subTest(line=line):
+                try:
+                    with contextlib.redirect_stderr(io.StringIO()) as complaint:
+                        build_parser().parse_args(words[3:])
+                except SystemExit:
+                    self.fail(complaint.getvalue())
 
     def test_every_file_named_in_the_documents_exists(self):
-        for name in (SKILL, RULES_SKILL, "README.md"):
-            for path in re.findall(r"\b(?:docs|examples|swift)/[\w./-]*\w", read(name)):
+        for name in (SKILL, ANSWERS, HANDOVER, "README.md"):
+            for path in re.findall(r"(?<![\w/])(?:docs|examples|gamedecon|swift|tests|tools)/[\w./-]*\w",
+                                   read(name)):
                 self.assertTrue(os.path.exists(os.path.join(ROOT, path)), "%s: %s" % (name, path))
 
-    def test_each_skill_has_its_name_and_the_old_one_steps_back(self):
-        new, old = front_matter(read(SKILL)), front_matter(read(RULES_SKILL))
-        self.assertEqual((new["name"], old["name"]), ("gamedecon", "gamedecon-rules"))
-        self.assertIn("ONLY when the owner explicitly asks for the rules way",
-                      old["description"])
+    def test_the_skill_has_its_name(self):
+        self.assertIn("name: gamedecon\n", read(SKILL).split("---\n")[1])
 
 
 if __name__ == "__main__":

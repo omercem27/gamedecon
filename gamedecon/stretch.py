@@ -8,8 +8,8 @@ import shlex
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Sequence, Tuple
 
-from .data import VIDEO_NUMBER, load_scan, parse_moment
-from .model import Frame, ScanData, VideoInfo
+from .data import FRAME_NAME, VIDEO_NUMBER, load_scan
+from .model import Box, Frame, ScanData, VideoInfo
 
 OCR_NAME = "ocr.jsonl"
 RUN_NAME = "run.json"
@@ -52,21 +52,26 @@ def recording_path(video: VideoInfo) -> str:
     return video.path
 
 
-def check_recordings(out_dir: str, videos: Sequence[VideoInfo]) -> None:
-    """Stop when another file lies at the place of a recording: its pictures would be shown with
-    the times and the text of the old one. The date alone may change, when a file is copied."""
+def replaced_recordings(out_dir: str, videos: Sequence[VideoInfo]) -> List[VideoInfo]:
+    """The recordings at whose place another file lies now: its pictures would be shown with the
+    times and the text of the old one. The date alone may change, when a file is copied."""
     try:
         with open(os.path.join(out_dir, RUN_NAME), encoding="utf-8") as handle:
             entries = json.load(handle).get("videos", [])
     except (OSError, ValueError):
-        return
+        return []
     sizes = {entry["name"]: entry.get("size") for entry in entries}
-    for video in videos:
-        size = sizes.get(video.name)
-        if size is not None and os.path.exists(video.path) and os.path.getsize(video.path) != size:
-            raise ValueError("The file %s is not the one whose text was read as %s: its size changed. "
-                             "Put the old recording back, or read the new one into another folder."
-                             % (video.path, video.name))
+    return [video for video in videos
+            if sizes.get(video.name) is not None and os.path.exists(video.path)
+            and os.path.getsize(video.path) != sizes[video.name]]
+
+
+def check_recordings(out_dir: str, videos: Sequence[VideoInfo]) -> None:
+    """Stop when another file lies at the place of a recording."""
+    for video in replaced_recordings(out_dir, videos):
+        raise ValueError("The file %s is not the one whose text was read as %s: its size changed. "
+                         "Put the old recording back, or read the new one into another folder."
+                         % (video.path, video.name))
 
 
 def seconds(ms: int) -> str:
@@ -83,11 +88,30 @@ def typed_moment(text: str) -> Tuple[Optional[str], int]:
     front "v2:754.5" or "v2:12:34.5"; or a frame name. Returns (recording or None, ms in it)."""
     head, _, rest = text.strip().partition(":")
     named = head if rest and VIDEO_NUMBER.match(head) else None
+    time = (rest if named else text).strip()
+    frame = FRAME_NAME.match(time if time.endswith(".jpg") else time + ".jpg")
+    if frame:
+        return named or frame.group("video"), int(frame.group("ms"))
     try:
-        return (named, parse_moment(rest)[1]) if named else parse_moment(text)
+        total = 0.0
+        for part in time.split(":"):
+            total = total * 60 + float(part)
+        return named, int(round(total * 1000))
     except ValueError:
         raise ValueError("%r is not a time. Write seconds (754.5) or minutes:seconds (12:34.5), with "
                          "several recordings the name in front (v2:754.5)." % text)
+
+
+def parse_box(text: str) -> Box:
+    """What --box says: x1,y1,x2,y2 in fractions of the frame."""
+    try:
+        values = tuple(float(part) for part in text.split(","))
+    except ValueError:
+        values = ()
+    if len(values) != 4 or not (0 <= values[0] < values[2] <= 1 and 0 <= values[1] < values[3] <= 1):
+        raise ValueError("--box needs four numbers from 0 to 1 as x1,y1,x2,y2, for example "
+                         "0.1,0.88,0.25,0.95")
+    return values  # type: ignore[return-value]
 
 
 def without_addresses(text: str) -> str:

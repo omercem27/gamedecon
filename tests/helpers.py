@@ -1,21 +1,22 @@
-"""Builders for tests: synthetic OCR results, rules and analyses, without any video.
+"""Builders for tests: synthetic read text and built results, without any video.
 
 A script is a list of (seconds, [texts]) steps. Every step becomes lines at a fixed sampling
 step, and each text is placed where a game would show it: "Level 3" top right, "Coins 1250"
 top left, a clock like "1:30" under it, short words with an "x" (booster counts) at the
-bottom, everything else in the middle. That matches the boxes of `RULES` below.
+bottom, everything else in the middle.
 """
+import csv
 import json
 import os
 import re
+import shutil
 import tempfile
+import unittest
 from typing import Dict, List, Optional, Sequence, Tuple
 
-from gamedecon.classify import classify_frames
 from gamedecon.data import load_scan
-from gamedecon.model import ScanData
-from gamedecon.rules import Rules, parse_rules
-from gamedecon.timeline import build_timeline
+from gamedecon.deliver import deliver
+from gamedecon.model import Analysis, ScanData
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 STEP_MS = 250
@@ -24,48 +25,8 @@ STEP_MS = 250
 TOP_LEFT = (0.05, 0.03, 0.3, 0.03)
 TOP_RIGHT = (0.7, 0.03, 0.2, 0.03)
 TIMER = (0.42, 0.11, 0.16, 0.03)
-DIFFICULTY = (0.4, 0.16, 0.2, 0.03)
 CENTRE = (0.25, 0.45, 0.5, 0.05)
 BOOSTER_BAR = (0.15, 0.85, 0.1, 0.03)
-
-RULES_CONFIG = {
-    "game": "Test Game",
-    "level": {"pattern": "^Level\\s*(\\d+)\\b", "box": [0.5, 0.0, 1.0, 0.1]},
-    "screens": [
-        {"name": "complete", "text": ["LEVEL COMPLETE"], "box": [0.0, 0.3, 1.0, 0.7]},
-        {"name": "failed", "text": ["LEVEL FAILED", "OUT OF MOVES"], "box": [0.0, 0.3, 1.0, 0.7]},
-        {"name": "continue", "text": ["^CONTINUE\\?$"], "box": [0.0, 0.3, 1.0, 0.7]},
-        {"name": "tutorial", "text": ["^NEW (BLOCKER|BOOSTER)$"], "box": [0.0, 0.3, 1.0, 0.7]},
-        {"name": "shop", "text": ["^SHOP$"], "box": [0.0, 0.3, 1.0, 0.7],
-         "only_without_level": True},
-        {"name": "ad", "text": ["^ADVERTISEMENT$"], "box": [0.0, 0.3, 1.0, 0.7]},
-        {"name": "home", "text": ["^PLAY$"], "box": [0.0, 0.3, 1.0, 0.7],
-         "only_without_level": True},
-    ],
-    "play_screens": ["play"], "win_screens": ["complete"], "fail_screens": ["failed"],
-    "menu_screens": ["home"], "shop_screens": ["shop"], "ad_screens": ["ad"],
-    "overlay_screens": ["tutorial"], "continue_screens": ["continue"],
-    "counters": [
-        {"name": "coins", "box": [0.0, 0.0, 0.5, 0.1], "kind": "currency"},
-        {"name": "timer", "box": [0.3, 0.1, 0.7, 0.15], "kind": "timer", "format": "m:ss"},
-    ],
-    "difficulty": {"box": [0.0, 0.15, 1.0, 0.2],
-                   "labels": {"Very Hard": ["^VERY HARD$"], "Hard": ["^HARD$"]}},
-    "boosters": [
-        {"name": "Hammer", "type": "Gameplay", "count_box": [0.1, 0.8, 0.3, 0.9],
-         "count_pattern": "x?\\s*({number})", "overlay_text": ["^HAMMER!$"],
-         "overlay_box": [0.0, 0.3, 1.0, 0.7]},
-        {"name": "Bomb", "type": "Gameplay", "price": {"counter": "coins", "amount": 100}},
-    ],
-}
-
-
-def make_rules(**changes: object) -> Rules:
-    """The test rules, with top-level keys replaced or added."""
-    config = json.loads(json.dumps(RULES_CONFIG))
-    config.update(changes)
-    return parse_rules(config, base_dir=ROOT)
-
 
 def place(text: str) -> Tuple[float, float, float, float]:
     """Where a game would show this text."""
@@ -75,18 +36,16 @@ def place(text: str) -> Tuple[float, float, float, float]:
         return TOP_LEFT
     if re.match(r"^\d{1,2}:\d\d$", text):
         return TIMER
-    if text in ("HARD", "VERY HARD"):
-        return DIFFICULTY
     if re.match(r"^x\d+$", text):
         return BOOSTER_BAR
     return CENTRE
 
 
 def script_lines(script: Sequence[Tuple[float, Sequence[str]]], video: str = "v1",
-                 step_ms: int = STEP_MS, start_ms: int = 0) -> List[Dict[str, object]]:
+                 step_ms: int = STEP_MS) -> List[Dict[str, object]]:
     """Frame lines of ocr.jsonl for a script."""
     lines = []
-    ms = start_ms
+    ms = 0
     for seconds, texts in script:
         for _ in range(int(round(seconds * 1000 / step_ms))):
             items = []
@@ -106,7 +65,7 @@ def script_lines(script: Sequence[Tuple[float, Sequence[str]]], video: str = "v1
 def write_ocr(videos: Sequence[Sequence[Tuple[float, Sequence[str]]]], path: str,
               step_ms: int = STEP_MS, recorded: Optional[Sequence[str]] = None,
               complete: bool = True) -> str:
-    """Write a version-2 ocr.jsonl with one header, the lines and a done line per video."""
+    """Write an ocr.jsonl with one header, the lines and a done line per video."""
     with open(path, "w", encoding="utf-8") as handle:
         for number, script in enumerate(videos, 1):
             name = "v%d" % number
@@ -114,8 +73,8 @@ def write_ocr(videos: Sequence[Sequence[Tuple[float, Sequence[str]]]], path: str
             duration = len(lines) * step_ms
             header = {"video": name, "path": "/nonexistent/%s.mp4" % name, "duration_ms": duration,
                       "recorded": recorded[number - 1] if recorded else "",
-                      "recorded_source": "metadata" if recorded else "file",
-                      "fps": 1000.0 / step_ms, "start_ms": 0, "end_ms": duration, "mode": "full"}
+                      "native_width": 1080, "native_height": 2340,
+                      "fps": 1000.0 / step_ms, "start_ms": 0, "end_ms": duration}
             handle.write(json.dumps({"scan": header}) + "\n")
             for line in lines:
                 handle.write(json.dumps(line) + "\n")
@@ -138,15 +97,31 @@ def load_script(*videos: Sequence[Tuple[float, Sequence[str]]], step_ms: int = S
         os.remove(handle.name)
 
 
-def timeline_of(*videos: Sequence[Tuple[float, Sequence[str]]], rules: Optional[Rules] = None,
-                recorded: Optional[Sequence[str]] = None):
-    """Classify and build the timeline of a script. Returns (scan, rules, timeline)."""
-    rules = rules or make_rules()
-    scan = load_script(*videos, recorded=recorded)
-    classify_frames(scan.frames, rules)
-    return scan, rules, build_timeline(scan, rules)
+class BuiltFolder(unittest.TestCase):
+    """A folder with read text, and what `gamedecon build` makes of answers about it."""
 
+    def setUp(self):
+        self.folder = tempfile.mkdtemp(prefix="gamedecon-build-")
+        self.addCleanup(shutil.rmtree, self.folder)
+        self.out = os.path.join(self.folder, "out")
+        os.makedirs(self.out)
+        self.said: List[str] = []
 
-def results(timeline) -> List[Tuple[object, int, str]]:
-    """(level, try, result) of every attempt."""
-    return [(attempt.level, attempt.try_number, attempt.result) for attempt in timeline.attempts]
+    def record(self, *videos: Sequence[Tuple[float, Sequence[str]]],
+               recorded: Optional[Sequence[str]] = None) -> None:
+        write_ocr(videos, os.path.join(self.out, "ocr.jsonl"), recorded=recorded)
+
+    def build(self, author: str = "Ann Example", **answers: object) -> Analysis:
+        self.said = []
+        path = os.path.join(self.folder, "answers.json")
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump(answers, handle)
+        return deliver(self.out, path, author, clips="none", say=self.said.append)
+
+    def table(self, name: str) -> List[Dict[str, str]]:
+        with open(os.path.join(self.out, name), encoding="utf-8") as handle:
+            return list(csv.DictReader(handle))
+
+    def text(self, name: str) -> str:
+        with open(os.path.join(self.out, name), encoding="utf-8") as handle:
+            return handle.read()

@@ -3,12 +3,11 @@
 The layout follows the level-by-level deconstruction format the owner works with: a cover
 page, one row per level with metrics, boosters used and blockers present, and an overview
 of every blocker and booster, followed by the detailed sheets (Summary, Attempts, Economy,
-Screens, Coverage). Every value comes from the analysed recording, the rules file or the
-owner; nothing is copied from a reference workbook.
+Screens, Coverage). Every value comes from the answers or from the owner; nothing is copied
+from a reference workbook.
 
-openpyxl is optional for GameDecon as a whole; `write_workbook` raises WorkbookUnavailable
-with the install command when it is missing. Icons also need Pillow: without it the
-workbook is written with names only.
+openpyxl is optional for GameDecon as a whole: evidence.py loads this module only when it is there.
+Icons also need Pillow: without it the workbook is written with names only.
 
 Recipes that are not obvious from openpyxl alone were measured in the workbook probe
 (Excel for Mac, Numbers and Quick Look): a "<= 30" highlight paints empty cells green
@@ -18,18 +17,15 @@ an explicit size and offset; text that starts with "=" must be kept as text.
 import os
 from typing import Dict, List, Optional, Sequence, Tuple
 
-try:
-    from openpyxl import Workbook
-    from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
-    from openpyxl.formatting.rule import CellIsRule, ColorScaleRule, Rule
-    from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
-    from openpyxl.styles.differential import DifferentialStyle
-    from openpyxl.utils import get_column_letter
-    from openpyxl.worksheet.datavalidation import DataValidation
-except ImportError:  # reported by write_workbook
-    Workbook = None  # type: ignore[assignment,misc]
+from openpyxl import Workbook
+from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
+from openpyxl.formatting.rule import CellIsRule, ColorScaleRule, Rule
+from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+from openpyxl.styles.differential import DifferentialStyle
+from openpyxl.utils import get_column_letter
+from openpyxl.worksheet.datavalidation import DataValidation
 
-from .columns import (LEVEL_TITLE, Table, attempts_table, coverage_table, cycles_table, economy_table,
+from .columns import (Table, attempts_table, coverage_table, cycles_table, economy_table,
                       level_headers, level_values, screen_totals, screens_table)
 from .model import Analysis, MetricColumn, OverviewRow
 
@@ -39,7 +35,7 @@ SHEET_NAMES = ("Introduction", "Level Design Deconstruction", "Level Blockers Ov
 CYCLES_SHEET = "Cycles"           # after Economy, only when the summary has cycles
 
 # Colours (RRGGBB).
-HEADER_FILL = "999999"            # brief item 3: column headers on a grey fill
+HEADER_FILL = "999999"            # column headers
 GROUP_FILL = "CCCCCC"             # row-1 group headers
 TITLE_FILL = "333333"
 HIGHLIGHT_FILL = "B7E1CD"         # close calls: a light green
@@ -71,18 +67,10 @@ INTRO_BOX_HEADING_ROW = 12
 INTRO_BOX_BODY_ROWS = (13, 22)
 FOOTER = ("This document is a personal deconstruction. It is not affiliated with or endorsed "
           "by the game or its publisher.")
-POPUP_DRAFT_PREFIX = "Draft from the in-game popup: "
-# Where the values come from, on the cover page: with a rules file, or from answers.json.
-MEASURED_NOTE = ("Every value was read from the screen recording by GameDecon; the Coverage sheet "
-                 "lists everything that could not be read or had to be assumed, with the time to "
-                 "look at in the video.")
-ANSWERED_NOTE = ("Every value was seen in the screen recording by an agent, or computed from what "
-                 "it saw. The Coverage sheet lists every open question and every answer that is not "
-                 "certain.")
-
-
-class WorkbookUnavailable(Exception):
-    """openpyxl is missing."""
+# Where the values come from, on the cover page.
+ORIGIN_NOTE = ("Every value was seen in the screen recording by an agent, or computed from what "
+               "it saw. The Coverage sheet lists every open question and every answer that is not "
+               "certain.")
 
 
 # --- Small helpers ------------------------------------------------------------------------
@@ -221,8 +209,7 @@ def build_introduction(ws: object, analysis: Analysis) -> None:
     game = analysis.game or "the recorded game"
     paragraph = ("This document is a level-by-level deconstruction of %s. It covers %d levels "
                  "from a recording made on %s. %s"
-                 % (game, count, _recording_date(analysis),
-                    ANSWERED_NOTE if analysis.answered else MEASURED_NOTE))
+                 % (game, count, _recording_date(analysis), ORIGIN_NOTE))
     merged(ws, "B7:O10", paragraph, Font(size=12),
            Alignment(horizontal="left", vertical="top", wrap_text=True))
     for (first, last), (heading, bullets) in zip(INTRO_BOXES, intro_boxes(analysis)):
@@ -246,7 +233,7 @@ def _groups(analysis: Analysis) -> List[Tuple[int, int, str]]:
     credit = "Created by %s" % analysis.author if analysis.author else "Created with GameDecon"
     groups = [(1, 2, credit)]
     first = 3
-    for size, title in ((metrics, analysis.metrics_title), (boosters, "Boosters Used"),
+    for size, title in ((metrics, "Level Metrics"), (boosters, "Boosters Used"),
                         (blockers, "Level Blockers")):
         if size:
             groups.append((first, first + size - 1, title))
@@ -380,17 +367,14 @@ def build_overview(ws: object, title: str, headers: Sequence[str], rows: Sequenc
         ws.column_dimensions[get_column_letter(column)].width = width  # type: ignore[attr-defined]
     for offset, row in enumerate(rows):
         number = FIRST_DATA_ROW + offset
-        description = row.description
-        if row.description_source == "tutorial_popup":
-            description = POPUP_DRAFT_PREFIX + description
         level = row.first_level_cell()
         middle = (row.kind, level) if kind_first else (level, row.kind)
-        values = [None, row.name, middle[0], middle[1], description or None]
+        values = [None, row.name, middle[0], middle[1], row.description or None]
         for column, value in enumerate(values, 1):
             cell = put(ws, number, column, value)
             cell.alignment = Alignment(horizontal="left" if column == 5 else "center",
                                        vertical="center", wrap_text=column == 5)
-        lines = max(1, len(description) // int(DESCRIPTION_COLUMN_WIDTH) + 1)
+        lines = max(1, len(row.description) // int(DESCRIPTION_COLUMN_WIDTH) + 1)
         ws.row_dimensions[number].height = max(OVERVIEW_ROW_HEIGHT, 15.0 * lines)  # type: ignore
         shown = with_icons and row.icon and place_icon(
             ws, _icon_path(out_dir, row.icon), 1, number, ICON_COLUMN_WIDTH,
@@ -472,7 +456,7 @@ def build_summary(ws: object, analysis: Analysis, coverage_report: Sequence[str]
     rows.append(("GameDecon version", summary.gamedecon))
     last = write_table(ws, (["Item", "Value"], [list(row) for row in rows]))
     # The names of what paid and what was bought are the agent's, and longer.
-    ws.column_dimensions["A"].width = 60.0 if analysis.answered else 36.0  # type: ignore
+    ws.column_dimensions["A"].width = 60.0  # type: ignore[attr-defined]
     ws.column_dimensions["B"].width = 24.0  # type: ignore[attr-defined]
     put(ws, last + 2, 1, "Coverage report").font = Font(bold=True)
     for offset, line in enumerate(coverage_report, 3):
@@ -487,11 +471,8 @@ def build_screens(ws: object, analysis: Analysis) -> None:
 # --- The workbook -------------------------------------------------------------------------
 
 def write_workbook(analysis: Analysis, out_dir: str, with_icons: bool, has_timer: bool,
-                   has_board: bool, coverage_report: Sequence[str]) -> str:
-    """Write OUT/deconstruction.xlsx and return its path."""
-    if Workbook is None:
-        raise WorkbookUnavailable("The Excel workbook needs openpyxl. Install it with: "
-                                  "python3 -m pip install --user openpyxl")
+                   has_board: bool, coverage_report: Sequence[str]) -> None:
+    """Write OUT/deconstruction.xlsx."""
     book = Workbook()
     sheets = [book.active] + [book.create_sheet() for _ in SHEET_NAMES[1:]]
     for sheet, name in zip(sheets, SHEET_NAMES):
@@ -523,4 +504,3 @@ def write_workbook(analysis: Analysis, out_dir: str, with_icons: bool, has_timer
     temporary = os.path.join(out_dir, "." + WORKBOOK_NAME + ".tmp")
     book.save(temporary)
     os.replace(temporary, path)
-    return path

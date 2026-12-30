@@ -410,7 +410,7 @@ class SheetTest(unittest.TestCase):
                       self.boards(first, dict(first, at_s=2, rows=6))[1])
 
     def test_cells_that_are_not_square_are_doubted(self):
-        # The header of the synthetic scan has no size, so a tall phone is assumed.
+        # The header of the synthetic scan names a tall phone.
         _, said, _ = self.boards({"at_s": 1, "cols": 4, "rows": 9, "box": [0.1, 0.25, 0.9, 0.75]})
         self.assertIn("not square", said)
 

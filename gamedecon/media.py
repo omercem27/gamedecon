@@ -1,8 +1,8 @@
-"""Evidence from the recordings: frames, crops, clips and loudness, through the Swift tools.
+"""Evidence from the recordings: frames, crops and clips, through the Swift tools.
 
-Everything here is resumable: files that already exist are kept, so running the pipeline
-again only makes what is missing. Failures come back per item (a missing frame, a clip that
-could not be cut) so the pipeline can list them in the coverage report and carry on.
+Everything here is resumable: files that already exist are kept, so building the workbook again
+only makes what is missing. Failures come back per item (a missing frame, a clip that could not
+be cut) so the pipeline can list them in the coverage report and carry on.
 """
 import os
 import tempfile
@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Sequence, Tuple
 
 from .model import Box
-from .tools import EXIT_MEDIA, EXIT_NO_AUDIO, EXIT_OK, ToolError, run_tool
+from .tools import EXIT_MEDIA, EXIT_OK, run_tool
 
 
 @dataclass
@@ -18,7 +18,6 @@ class GrabResult:
     """What a grab call produced: one path per time it could write, and the times it could not."""
     paths: Dict[int, str] = field(default_factory=dict)
     missing: List[int] = field(default_factory=list)
-    problem: str = ""
 
 
 @dataclass
@@ -71,7 +70,7 @@ def grab(video_path: str, prefix: str, times_ms: Sequence[int], out_dir: str,
             args += ["--suffix", suffix]
         if nearest:
             args.append("--nearest")
-        process = run_tool("grab", args, allowed=(EXIT_OK, EXIT_MEDIA))
+        run_tool("grab", args, allowed=(EXIT_OK, EXIT_MEDIA))
     finally:
         os.remove(handle.name)
     for ms in wanted:
@@ -80,8 +79,6 @@ def grab(video_path: str, prefix: str, times_ms: Sequence[int], out_dir: str,
             result.paths[ms] = path
         else:
             result.missing.append(ms)
-    if process.returncode != EXIT_OK:
-        result.problem = process.stderr.strip()
     return result
 
 
@@ -121,21 +118,3 @@ def _clip_errors(stderr: str) -> Dict[str, str]:
         if reason:
             errors[name] = reason
     return errors
-
-
-def audio(video_path: str, out_csv: str, window_ms: int) -> str:
-    """Write the loudness of a recording to `out_csv`. Returns "written", "exists" or "no_audio"."""
-    if os.path.exists(out_csv):
-        return "exists"
-    os.makedirs(os.path.dirname(out_csv) or ".", exist_ok=True)
-    temporary = out_csv + ".tmp"
-    process = run_tool("audio", [video_path, "--window", str(window_ms), "--out", temporary],
-                       allowed=(EXIT_OK, EXIT_NO_AUDIO))
-    if process.returncode == EXIT_NO_AUDIO:
-        if os.path.exists(temporary):
-            os.remove(temporary)
-        return "no_audio"
-    if not os.path.exists(temporary):
-        raise ToolError("The audio tool finished but wrote no file for %s." % video_path)
-    os.replace(temporary, out_csv)
-    return "written"

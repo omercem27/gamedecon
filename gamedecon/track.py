@@ -26,12 +26,10 @@ from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 from .answers import Answers, LevelAnswer, free_of, interruptions, load_answers
-from .counters import VALUE_STATUSES
-from .framecmd import parse_box
 from .model import Frame, FrameRef, Text
 from .numbers import (NUMBER_PLACEHOLDER, ParsedNumber, compile_pattern, fold_cyrillic_lookalikes,
                       parse_number, parse_timer)
-from .stretch import (Stretch, chosen_stretches, command, frames_of, read_text_of, seconds,
+from .stretch import (Stretch, chosen_stretches, command, frames_of, parse_box, read_text_of, seconds,
                       without_addresses)
 
 LEAST_SAMPLES = 2             # a value on fewer samples in a row is no value
@@ -93,9 +91,9 @@ class Ignored:
 # --- Reading ------------------------------------------------------------------------------
 
 def number_parser(pattern: str, kind: str, decimals: bool, decimal_marks: str = "",
-                  timer_format: str = "") -> Parser:
-    """How the text in the box is read, as for a counter of a rules file. Billions, trillions and
-    currency signs are understood too."""
+                  clock_only: bool = False) -> Parser:
+    """How the text in the box is read. Billions, trillions and currency signs are understood
+    too."""
     if pattern and "(" not in pattern:
         pattern = pattern.replace(NUMBER_PLACEHOLDER, "(" + NUMBER_PLACEHOLDER + ")")
     try:
@@ -112,7 +110,7 @@ def number_parser(pattern: str, kind: str, decimals: bool, decimal_marks: str = 
         if compiled is None:
             text = CURRENCY_SIGNS.sub(" ", text)
         if kind == "timer":
-            return parse_timer(text, compiled, timer_format, decimals)
+            return parse_timer(text, compiled, decimals, clock_only)
         return parse_number(text, compiled, decimals, SUFFIXES, decimal_marks)
     return parse
 
@@ -165,7 +163,7 @@ def read_numbers(frames: Sequence[Frame], box: Sequence[float], parse: Parser, i
         inside = [text for text in frame.texts if text.inside(box)]
         for text in inside:
             parsed = parse(text.s) if text.conf >= LEAST_CONFIDENCE else None
-            if parsed is None or parsed.status not in VALUE_STATUSES or text.clipped:
+            if parsed is None or parsed.value is None or text.clipped:
                 continue
             taken = [place for _, place in reading.numbers]
             place = next((one for one in places if one.holds(text)
@@ -175,7 +173,7 @@ def read_numbers(frames: Sequence[Frame], box: Sequence[float], parse: Parser, i
                 places.append(place)
             place.at, place.height = text, max(place.height, text.h)
             place.samples.add((frame.video, frame.ms))
-            value = float(parsed.value)  # type: ignore[arg-type]
+            value = parsed.value
             reading.numbers.append((value, place))
             if parsed.status == "repaired":
                 ignored.repaired['"%s" as %s' % (parsed.token, _number(value))] += 1
@@ -251,7 +249,7 @@ def just_outside(frames: Sequence[Frame], box: Sequence[float], parse: Parser) -
     found: List[Beside] = []
     for frame in frames:
         near = [text for text in frame.texts if text.conf >= LEAST_CONFIDENCE and text.inside(wide)
-                and parse(text.s).status in VALUE_STATUSES]
+                and parse(text.s).value is not None]
         inside = any(text.inside(box) for text in near)
         for text in near:
             if text.inside(box):
@@ -396,7 +394,7 @@ def make_tracker(frames: Sequence[Frame], box: str, pattern: str, kind: str, dec
     if kind == "timer":
         # Where a clock with a colon is read, a number without one ("Level 8") is no timer.
         clocks = sum(":" in text and parse(text).status == "ok" for text in texts)
-        return Tracker(crop, kind, number_parser(pattern, kind, decimals, timer_format="m:ss")
+        return Tracker(crop, kind, number_parser(pattern, kind, decimals, clock_only=True)
                        if clocks >= LEAST_SAMPLES else parse)
     if decimals and places == 3:
         marks = ".,"

@@ -46,21 +46,17 @@ class SliceTest(unittest.TestCase):
                     handle.write(json.dumps({"scan": {"video": "v1", "start_ms": item.start_ms}}) + "\n")
                     for ms in range(item.start_ms, item.end_ms, 1000):
                         handle.write(json.dumps({"f": "v1_%08d.jpg" % ms, "t": []}) + "\n")
-                    handle.write(json.dumps({"done": {"video": "v1", "lines": 10, "read": 10,
-                                                      "copied": 0, "errors": 0, "seconds": 2.0,
-                                                      "longest_hold_ms": 33}}) + "\n")
+                    handle.write(json.dumps({"done": {"video": "v1", "lines": 10}}) + "\n")
             ocr = os.path.join(folder, "ocr.jsonl")
-            added = merge_parts(VideoScan("v1", "/x.mp4", {"video": "v1", "duration_ms": 20000}),
-                                slices, ocr)
+            merge_parts(VideoScan("v1", "/x.mp4", {"video": "v1", "duration_ms": 20000}),
+                        slices, ocr)
             with open(ocr, encoding="utf-8") as handle:
                 lines = [json.loads(line) for line in handle]
-            self.assertEqual(added, 20)
             self.assertEqual(list(lines[0]), ["scan"])
             self.assertEqual(lines[0]["scan"]["duration_ms"], 20000)
             self.assertEqual([line["f"] for line in lines[1:-1]],
                              ["v1_%08d.jpg" % ms for ms in range(0, 20000, 1000)])
-            self.assertEqual(lines[-1]["done"]["lines"], 20)
-            self.assertEqual(lines[-1]["done"]["slices"], 2)
+            self.assertEqual(lines[-1], {"done": {"video": "v1", "lines": 20}})
             self.assertFalse(any(os.path.exists(item.part) for item in slices))
         finally:
             shutil.rmtree(folder)
@@ -79,6 +75,36 @@ os.chmod(out, 0o755)
 with open(os.environ["COMPILED"], "a") as handle:
     handle.write("once\\n")
 """
+
+
+class PlanTest(unittest.TestCase):
+    """An unfinished reading goes on, unless its slices or settings were others."""
+
+    def setUp(self):
+        self.folder = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.folder)
+        self.part = os.path.join(self.folder, "v1_0.jsonl")
+        self.said = []
+        self.plan = {"settings": {"fps": 4.0, "width": 0, "lang": "en-US", "fast": False}, "jobs": 4,
+                     "slices": [["v1", 0, 20000]]}
+
+    def goes_on(self, **settings):
+        """Whether the part file stays when the folder was left with these settings."""
+        open(self.part, "w").close()
+        old = dict(self.plan, settings=dict(self.plan["settings"], **settings))
+        with open(os.path.join(self.folder, tools.PLAN_FILE), "w", encoding="utf-8") as handle:
+            json.dump(old, handle)
+        tools._check_plan(self.folder, self.plan, self.said.append)
+        return os.path.exists(self.part)
+
+    def test_a_plan_of_0_3_with_settings_that_are_gone_goes_on(self):
+        self.assertTrue(self.goes_on())
+        self.assertTrue(self.goes_on(regions_file="", skip_unchanged=False, audit_ms=2000, changes=0.0))
+        self.assertEqual(self.said, [])
+
+    def test_other_settings_start_again(self):
+        self.assertFalse(self.goes_on(fps=8.0))
+        self.assertEqual(len(self.said), 1)
 
 
 class BuildTest(unittest.TestCase):
@@ -165,6 +191,36 @@ class ReadingLockTest(unittest.TestCase):
         self.assertEqual(signal.getsignal(signal.SIGTERM), signal.SIG_DFL)
 
 
+class DemoScanTest(unittest.TestCase):
+    """The real scan tool on the demo recording (after `make demo`)."""
+
+    VIDEO = os.path.join(tools.ROOT, "demo", "demo_part2.mp4")
+    KILL_AFTER_S = 3.0
+
+    def setUp(self):
+        if not os.path.exists(self.VIDEO):
+            self.skipTest("there is no demo recording; run `make demo`")
+        self.folder = tempfile.mkdtemp(prefix="gamedecon-scan-")
+        self.addCleanup(shutil.rmtree, self.folder)
+
+    def frame_lines(self, path):
+        with open(path, encoding="utf-8") as handle:
+            return [line for line in map(json.loads, handle) if "f" in line]
+
+    def test_slices_and_a_killed_scan_give_the_lines_of_one_whole_scan(self):
+        tools.scan_videos([("v1", self.VIDEO)], self.folder, tools.ScanSettings(), 4, lambda line: None)
+        command = [tools.build_tool("scan"), self.VIDEO, os.path.join(self.folder, "one.jsonl")]
+        process = subprocess.Popen(command)
+        time.sleep(self.KILL_AFTER_S)
+        process.kill()
+        process.wait()
+        before = len(self.frame_lines(command[-1]))
+        subprocess.run(command, check=True)
+        lines = self.frame_lines(command[-1])
+        self.assertTrue(0 < before < len(lines), before)
+        self.assertEqual(lines, self.frame_lines(os.path.join(self.folder, "ocr.jsonl")))
+
+
 class MediaTest(unittest.TestCase):
     def test_clip_errors_are_read_per_clip(self):
         stderr = ("clip: attempt_002.mp4: the segment starts at 40000 ms, after the end of a.mp4\n"
@@ -176,21 +232,3 @@ class MediaTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
-
-
-class ClipLengthTest(unittest.TestCase):
-    """GD-10: clips must not copy whole recordings."""
-
-    def test_a_short_attempt_keeps_its_whole_clip(self):
-        from gamedecon.pipeline import shorten_segments
-        self.assertEqual(shorten_segments([("a", 0, 40000)], 60000), [("a", 0, 40000)])
-
-    def test_a_long_attempt_keeps_its_start_and_its_end(self):
-        from gamedecon.pipeline import shorten_segments
-        self.assertEqual(shorten_segments([("a", 10000, 472000)], 60000),
-                         [("a", 10000, 40000), ("a", 442000, 472000)])
-
-    def test_an_attempt_over_two_files_keeps_the_start_of_one_and_the_end_of_the_other(self):
-        from gamedecon.pipeline import shorten_segments
-        self.assertEqual(shorten_segments([("a", 0, 100000), ("b", 0, 100000)], 60000),
-                         [("a", 0, 30000), ("b", 70000, 100000)])

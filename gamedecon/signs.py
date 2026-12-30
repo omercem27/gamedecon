@@ -15,8 +15,8 @@ from typing import Callable, Dict, FrozenSet, List, Optional, Sequence, Set, Tup
 
 from .answers import PLAY, Answers, BreakAnswer, LevelAnswer, Span, free_of, interruptions
 from .model import Frame, ScanData, Text
-from .numbers import (fold_cyrillic_lookalikes, parse_number, parse_timer, repair_number_tokens,
-                      text_of_value)
+from .numbers import (fold_cyrillic_lookalikes, parse_number, parse_timer, parse_unit_clock,
+                      repair_number_tokens, text_of_value)
 
 ASIDE, ABOVE = 6, 2          # hundredths of the screen: this near is the same place
 STATUS_BAR = 0.045           # above this: the phone's clock and battery, in game and ad alike
@@ -84,8 +84,8 @@ def balance_of(text: str) -> Optional[float]:
 @functools.lru_cache(maxsize=200000)
 def clock_of(text: str) -> Optional[float]:
     """The seconds of a clock: "1:49", "1m 49s", or a bare number."""
-    for timer_format in ("", "h:m:s"):
-        value = parse_timer(text, timer_format=timer_format).value
+    for parse in (parse_timer, parse_unit_clock):
+        value = parse(text).value
         if value is not None:
             return value
     return number_of(text)

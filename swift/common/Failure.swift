@@ -6,14 +6,12 @@ import Foundation
 
 /// Exit codes shared by all tools. `gamedecon/tools.py` turns them into plain-language messages.
 enum ExitCode {
-  /// The command line or an input file (for example a regions file) is wrong.
+  /// The command line or an input file (for example a list of clips) is wrong.
   static let usage: Int32 = 1
   /// The output was started with other settings, or the video changed since then.
   static let settingsMismatch: Int32 = 2
   /// A video, image or output file could not be read or written (also: missing or damaged video).
   static let media: Int32 = 3
-  /// Nothing to do because the video has no audio track (audio tool only).
-  static let noAudio: Int32 = 4
 }
 
 /// An error a tool stops with: one sentence for the user and the exit code that goes with it.
