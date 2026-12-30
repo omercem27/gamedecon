@@ -61,10 +61,16 @@ class Instructions(unittest.TestCase):
                     self.fail(complaint.getvalue())
 
     def test_every_file_named_in_the_documents_exists(self):
-        for name in (SKILL, ANSWERS, HANDOVER, "README.md"):
+        for name in (SKILL, ANSWERS, HANDOVER, "README.md", "AGENTS.md"):
             for path in re.findall(r"(?<![\w/])(?:docs|examples|gamedecon|swift|tests|tools)/[\w./-]*\w",
                                    read(name)):
                 self.assertTrue(os.path.exists(os.path.join(ROOT, path)), "%s: %s" % (name, path))
+
+    def test_every_agent_is_led_to_the_same_skill(self):
+        shared = os.path.join(".agents", "skills", "gamedecon", "SKILL.md")
+        self.assertEqual(read(shared), read(SKILL))
+        for name in ("AGENTS.md", "README.md"):
+            self.assertIn(".agents/skills/gamedecon/", read(name))
 
     def test_the_skill_has_its_name(self):
         self.assertIn("name: gamedecon\n", read(SKILL).split("---\n")[1])

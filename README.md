@@ -4,8 +4,8 @@ Turn a screen recording of a mobile game into a game deconstruction in Excel.
 
 ![A screen recording goes in, a deconstruction workbook comes out](docs/how-it-works.png)
 
-You give it a recording. An AI agent (Claude Code) looks at it the way you would and writes down
-what happened; GameDecon does everything a program does better than an agent:
+You give it a recording. Your AI coding agent looks at it the way you would and writes down what
+happened; GameDecon does everything a program does better than an agent:
 
 | The agent | GameDecon |
 |---|---|
@@ -23,18 +23,18 @@ Other kinds, such as strategy, live matches against others or landscape games, h
 - A Mac with macOS 15+ and the Xcode command line tools (`xcode-select --install`)
 - Python 3.8+ (the one that comes with macOS is fine)
 - `python3 -m pip install --user openpyxl pillow` (Excel workbook, pictures)
-- [Claude Code](https://claude.com/claude-code)
+- A coding agent that can run commands and open pictures
 
 Nothing else: no ffmpeg, no separate text recognition.
 
 ## Quick start
 
-1. Clone this repo and open the folder in Claude Code.
+1. Clone this repo and open the folder in your coding agent.
 2. Put your recording in `recordings/`. Several files of one session are fine.
 3. Ask: *"Analyse recordings/my_game.mp4"*
 
-The skill in `.claude/skills/gamedecon/` takes it from there. At the end you find in
-`my-games/<game>/`:
+The agent finds its instructions in `AGENTS.md` and `.agents/skills/gamedecon/`; if yours does not
+look there by itself, tell it to read `AGENTS.md`. At the end you find in `my-games/<game>/`:
 
 - `out/deconstruction.xlsx`: the workbook
 - `SESSION_REPORT.md`: the findings in plain words, and what stayed unsure
@@ -67,7 +67,7 @@ Every entry has its time in the recording, so you can look it up.
   that is not sure, every doubt the agent looked at with the reason it gave, and its notes.
 - Click a level number in the workbook to play its clip (or open `out/clips.html`), and compare a
   few levels yourself.
-- Something wrong? Tell Claude Code which level or time. It looks again, corrects the answer and
+- Something wrong? Tell the agent which level or time. It looks again, corrects the answer and
   builds the workbook anew. Do not correct the workbook itself: the next build overwrites it.
 
 ## Speed

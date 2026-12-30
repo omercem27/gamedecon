@@ -31,7 +31,7 @@ win screen. Those can be found without knowing the game, and that is the job of 
 | Delivery | `deliver.py`, `economy.py`, `cycles.py`, `coverage.py`, `summary.py` | the answers as tries, rows, totals, cycles, open questions and headline numbers (the shapes are in `model.py`) |
 | | `evidence.py`, `sheets.py`, `media.py` | frames, icons, contact sheets and clips, and the order in which everything is written |
 | | `columns.py`, `report.py`, `workbook.py` | every table once, for the CSV files and the workbook; report, `summary.json`; the Excel file |
-| Instructions | `.claude/skills/gamedecon/SKILL.md` | how the agent works, in the order that needs the fewest pictures; the traps that caused wrong answers. No definitions: those are in `docs/ANSWERS.md` |
+| Instructions | `AGENTS.md`, `.agents/skills/gamedecon/SKILL.md` (the same folder as `.claude/skills/gamedecon`, by a link, because agents look in different places) | how the agent works, in the order that needs the fewest pictures; the traps that caused wrong answers. No definitions: those are in `docs/ANSWERS.md` |
 
 ## The files in OUT
 
@@ -91,4 +91,4 @@ open linked clips it was not given access to, so `clips.html` links every clip a
 
 Not proved: sideways recordings are handled by the tools but are not part of `make check`, and
 LibreOffice was never tried. How accurate the agent is was measured only on
-small tests, mostly on short puzzle games, with keys that Claude made or checked.
+small tests, mostly on short puzzle games, with keys that an AI made or checked.

@@ -20,8 +20,8 @@ result, one ad, one change of a balance. This text only says how to find the ans
   out what you could not establish, or mark it `"sure": false` and say why in `note`. A wrong value
   marked sure is the worst result of all.
 - **Never change GameDecon**: nothing in `gamedecon/`, `swift/`, `bin/`, `tests/`, `tools/`,
-  `examples/`, `docs/`, `.claude/`, `Makefile`, `README.md`, with no tool and no shell command. A
-  bug or a missing feature goes into the report.
+  `examples/`, `docs/`, `.agents/`, `.claude/`, `AGENTS.md`, `Makefile`, `README.md`, with no tool
+  and no shell command. A bug or a missing feature goes into the report.
 - **You write only in the game's folder**, `my-games/<game>/`. No commits, no pushes.
 - **Nothing leaves the Mac**: do not upload recordings, frames or read text, and do not search the
   web with what they show.
@@ -93,8 +93,8 @@ python3 -m gamedecon text --out OUT --find "level|stage|complete|failed"
 ```
 
 One picture every 8 to 10 s. This takes a minute or two for ten minutes of recording; run it in the
-background when the recording is longer. It prints where the sheets are: **open every one** (Read
-shows images). Every picture has its file and time above it. `text` prints the text on screen
+background when the recording is longer. It prints where the sheets are: **open every one** as a
+picture. Every picture has its file and time above it. `text` prints the text on screen
 wherever it changes, and until when it stays. In ads and hubs it is noisy; `--find` and `--box` (one
 part of the screen) make it short. Read its last lines: they say what it left out.
 
@@ -274,7 +274,7 @@ cp OUT/ocr.jsonl OUT/run.json GAME/second/out/
 ```
 
 Start a new agent (a subagent, or a new session) and tell it only: follow
-`.claude/skills/gamedecon/SKILL.md` from step 2 to step 7, with `GAME/second` as the game's folder;
+`.agents/skills/gamedecon/SKILL.md` from step 2 to step 7, with `GAME/second` as the game's folder;
 the text is already read; do not open anything else in `GAME`. Then:
 
 ```bash
