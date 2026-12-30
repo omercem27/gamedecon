@@ -185,7 +185,7 @@ class ReadingLockTest(unittest.TestCase):
 
     def test_kill_ends_like_control_c(self):
         with self.assertRaises(KeyboardInterrupt):
-            with tools._ending_on_sigterm():
+            with tools.ending_on_sigterm():
                 os.kill(os.getpid(), signal.SIGTERM)
                 time.sleep(5)
         self.assertEqual(signal.getsignal(signal.SIGTERM), signal.SIG_DFL)

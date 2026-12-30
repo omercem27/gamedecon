@@ -88,6 +88,10 @@ func parseScanOptions(_ arguments: [String]) throws -> ScanOptions {
     throw parsed.usageError("--end must be later than --start")
   }
   guard !languages.isEmpty else { throw parsed.usageError("--lang needs at least one language, for example en-US") }
+  let known = try knownLanguages(fast: options.recognition.fast)
+  if let unknown = languages.first(where: { !known.contains($0) }) {
+    throw parsed.usageError("this macOS cannot read the language \"\(unknown)\". It knows: \(known.joined(separator: " "))")
+  }
   return options
 }
 

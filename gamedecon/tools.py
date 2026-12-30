@@ -323,7 +323,7 @@ def reading_lock(out_dir: str) -> Iterator[int]:
 
 
 @contextlib.contextmanager
-def _ending_on_sigterm() -> Iterator[None]:
+def ending_on_sigterm() -> Iterator[None]:
     """`kill` ends the command like Ctrl-C: the scan processes are stopped too."""
     def stop(number: int, frame: object) -> None:
         raise KeyboardInterrupt
@@ -345,6 +345,13 @@ def describe_video(prefix: str, path: str, settings: ScanSettings) -> VideoScan:
                       + settings.arguments())
     header = json.loads(result.stdout.strip().splitlines()[-1])["scan"]
     return VideoScan(prefix=prefix, path=path, header=header)
+
+
+def check_settings(path: str, settings: ScanSettings) -> None:
+    """Stop when scan does not take these settings, such as a language that this macOS cannot read.
+    Whether it can open the recording is another question."""
+    run_tool("scan", [path, os.devnull, "--describe"] + settings.arguments(),
+             allowed=(EXIT_OK, EXIT_MEDIA))
 
 
 def _check_plan(parts_dir: str, plan: Dict[str, object], say: Callable[[str], None]) -> None:
@@ -466,7 +473,7 @@ def scan_videos(videos: Sequence[Tuple[str, str]], out_dir: str, settings: ScanS
     `videos` is a list of (prefix, path). Videos already complete in ocr.jsonl are skipped;
     unfinished slices continue where they stopped.
     """
-    with reading_lock(out_dir), _ending_on_sigterm():
+    with reading_lock(out_dir), ending_on_sigterm():
         return _scan_videos(videos, out_dir, settings, jobs, say)
 
 

@@ -7,8 +7,8 @@ import unittest
 from unittest import mock
 
 from gamedecon import reading
-from gamedecon.reading import clear_run, read_json, read_recordings
-from gamedecon.tools import ScanSettings
+from gamedecon.reading import clear_run, peek_recordings, read_json, read_recordings
+from gamedecon.tools import ScanSettings, ToolError
 
 
 class ReadTest(unittest.TestCase):
@@ -20,13 +20,26 @@ class ReadTest(unittest.TestCase):
         self.out = os.path.join(self.folder, "out")
         self.said = []
         self.scanned = []
-        patch = mock.patch.object(reading, "scan_videos", self.fake_scan)
-        patch.start()
-        self.addCleanup(patch.stop)
+        for name, stand_in in (("scan_videos", self.fake_scan), ("readable_recordings", self.readable),
+                                ("check_settings", self.check_settings)):
+            patch = mock.patch.object(reading, name, stand_in)
+            patch.start()
+            self.addCleanup(patch.stop)
 
     def fake_scan(self, videos, out_dir, settings, jobs, say):
         self.scanned.append(videos)
         return True
+
+    @staticmethod
+    def check_settings(path, settings):
+        if settings.lang == "xx-YY":
+            raise ToolError("cannot read the language")
+
+    @staticmethod
+    def readable(videos, out_dir, say):
+        """An MKV is read from the MP4 made of it; everything else where it is."""
+        return [os.path.join(out_dir, "converted", "v%d.mp4" % number) if path.endswith(".mkv")
+                else path for number, path in enumerate(videos, 1)]
 
     def read(self, videos=None, fresh=False, **settings):
         read_recordings(videos or [self.video], self.out, ScanSettings(**settings), 1, fresh,
@@ -39,6 +52,30 @@ class ReadTest(unittest.TestCase):
         for words in ("look --out", "text --out", os.path.join(self.folder, "answers.json"),
                       "check --out"):
             self.assertIn(words, self.said[-1])
+
+    def test_the_converted_file_is_read_and_the_recording_remembered(self):
+        recording = os.path.join(self.folder, "b.mkv")
+        open(recording, "w").close()
+        self.read([self.video, recording])
+        self.assertEqual(self.scanned, [[("v1", self.video), ("v2", os.path.join(
+            self.out, "converted", "v2.mp4"))]])
+        videos = read_json(os.path.join(self.out, "run.json"))["videos"]
+        self.assertEqual([video["path"] for video in videos], [self.video, recording])
+
+    def test_an_unknown_language_leaves_no_mark_in_the_folder(self):
+        self.assertRaises(ToolError, self.read, lang="xx-YY")
+        self.read()
+
+    def test_a_first_look_never_touches_the_folder_of_other_recordings(self):
+        other = os.path.join(self.folder, "b.mp4")
+        open(other, "w").close()
+        with mock.patch.object(reading, "peek") as peek:
+            peek_recordings([self.video], self.out)      # before reading, and after it
+            self.read(lang="ja-JP")
+            peek_recordings([self.video], self.out)
+            self.assertEqual(peek.call_count, 2)
+            with self.assertRaisesRegex(ValueError, "holds another run: it was made from other"):
+                peek_recordings([other], self.out)
 
     def test_other_recordings_or_settings_are_never_mixed_into_a_folder(self):
         self.read()

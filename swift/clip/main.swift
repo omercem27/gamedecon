@@ -114,6 +114,33 @@ func temporaryURL(for output: URL) -> URL {
   return output.deletingLastPathComponent().appendingPathComponent("." + output.lastPathComponent + ".tmp.mp4")
 }
 
+/// Exporting before macOS 15. Those calls are deprecated since; through a protocol they can stay for
+/// the older systems without a warning on the newer ones.
+protocol OlderExport {
+  func exportOlderWay(to file: URL) async throws
+}
+
+extension AVAssetExportSession: OlderExport {
+  @available(macOS, deprecated: 15)
+  func exportOlderWay(to file: URL) async throws {
+    outputURL = file
+    outputFileType = .mp4
+    await export()
+    guard status == .completed else {
+      throw error ?? ToolFailure(message: "the export stopped early", code: ExitCode.media)
+    }
+  }
+}
+
+func write(_ session: AVAssetExportSession, to file: URL) async throws {
+#if compiler(>=6.0)  // older compilers do not know the newer call at all
+  if #available(macOS 15, *) {
+    return try await session.export(to: file, as: .mp4)
+  }
+#endif
+  try await (session as OlderExport).exportOlderWay(to: file)
+}
+
 func makeClip(_ request: ClipRequest) async throws {
   let output = request.output
   if FileManager.default.fileExists(atPath: output.path) { return }
@@ -130,7 +157,7 @@ func makeClip(_ request: ClipRequest) async throws {
   let temporary = temporaryURL(for: output)
   try? FileManager.default.removeItem(at: temporary)
   do {
-    try await session.export(to: temporary, as: .mp4)
+    try await write(session, to: temporary)
   } catch {
     try? FileManager.default.removeItem(at: temporary)
     throw ToolFailure(message: "cannot write \(output.path): \(error.localizedDescription)", code: ExitCode.media)

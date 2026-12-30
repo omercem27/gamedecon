@@ -24,6 +24,7 @@ win screen. Those can be found without knowing the game, and that is the job of 
 |---|---|---|
 | Contract | `docs/ANSWERS.md`, `answers.py` | the keys; reads the file into typed objects and reports all problems of shape at once |
 | Reading | `reading.py`, `tools.py`, `swift/` | the text into OUT, in slices that can be interrupted; building and running the Swift tools |
+| | `convert.py`, `peek.py` | an MP4 of a recording that macOS cannot open, with ffmpeg; one sheet before reading, to see the language |
 | Read text | `data.py`, `numbers.py`, `stretch.py` | loading `ocr.jsonl`; numbers and clocks out of recognised text; what `--out`, `--from`, `--box` ... mean |
 | Tools for the agent | `look.py`, `edges.py`, `textline.py`, `track.py` | contact sheets of a stretch, and counted grids over their frames; which frames show an edge; text changes; one number over time |
 | Checking | `check.py` with `check_sums.py`, `check_levels.py`, `check_values.py`, `check_edges.py` | contradictions and unseen places as questions: what the answers say about each other; balances, moves and timers against the text; starts, ends and results against the text |
@@ -39,6 +40,8 @@ win screen. Those can be found without knowing the game, and that is the job of 
   line. A line stands for the time until the next one, so the durations add up to the recording.
 - `run.json`: which recordings and settings the folder was read with. `read` refuses to mix others in;
   settings of 0.2 and 0.3 that are gone count only when they were not at their default.
+- `converted/`: the MP4 files made from recordings that macOS cannot open, and `converted.json`, which
+  says from what. `ocr.jsonl` names the MP4, `run.json` the recording. `--fresh` keeps them.
 - `looked.jsonl`: which moments and which part of the frame every `look` showed, so that `check` knows
   what nobody looked at.
 - `boards_checked.json`: each grid as it was drawn, so that `check` knows which boards were not drawn
@@ -89,6 +92,11 @@ open linked clips it was not given access to, so `clips.html` links every clip a
   file (`tools/demo_answers.py`) pass `check` without a contradiction or a doubted value, and the
   numbers of the workbook equal the truth.
 
-Not proved: sideways recordings are handled by the tools but are not part of `make check`, and
-LibreOffice was never tried. How accurate the agent is was measured only on
-small tests, mostly on short puzzle games, with keys that an AI made or checked.
+The Swift tools must also compile for macOS 14, with the SDK of macOS 15 (a call that is newer needs
+`#available`; the newest SDK does not complain about every one):
+`swiftc -typecheck -sdk .../MacOSX15.sdk -target arm64-apple-macos14.0 swift/common/*.swift swift/clip/main.swift`
+
+Not proved: running on macOS 14, which was only compiled for. Languages other than English and Turkish
+were read right on generated pictures, not in a real game. Sideways recordings are handled by the
+tools but are not part of `make check`, and LibreOffice was never tried. How accurate the agent is
+was measured only on small tests, mostly on short puzzle games, with keys that an AI made or checked.

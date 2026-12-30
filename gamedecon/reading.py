@@ -13,9 +13,11 @@ from typing import Callable, Dict, List, Sequence
 
 from . import __version__
 from .answers import ANSWERS_NAME
+from .convert import readable_recordings
 from .look import BOARDS_CHECKED_NAME, LOOKED_NAME
+from .peek import peek
 from .stretch import OCR_NAME, RUN_NAME, command
-from .tools import ScanSettings, scan_videos
+from .tools import ScanSettings, check_settings, scan_videos
 
 Say = Callable[[str], None]
 
@@ -70,7 +72,8 @@ def _describe_difference(old: Dict[str, object], new: Dict[str, object]) -> str:
 
 
 def clear_run(out_dir: str) -> None:
-    """Remove everything an earlier run wrote into the folder (--fresh)."""
+    """Remove everything an earlier run wrote into the folder (--fresh). Converted recordings stay:
+    `readable_recordings` knows which of them still fit."""
     for name in RUN_FOLDERS:
         shutil.rmtree(os.path.join(out_dir, name), ignore_errors=True)
     for name in (OCR_NAME, RUN_NAME, EVIDENCE_LEDGER, LOOKED_NAME, BOARDS_CHECKED_NAME) \
@@ -104,14 +107,25 @@ def update_manifest(out_dir: str, **values: object) -> None:
     write_json(path, manifest)
 
 
+def peek_recordings(videos: Sequence[str], out_dir: str, say: Say = print) -> None:
+    """One sheet of the session, before its text is read (--peek)."""
+    old, now = read_json(os.path.join(out_dir, RUN_NAME)), {"videos": _video_entries(videos)}
+    if old and old.get("videos") != now["videos"]:
+        raise ValueError("The folder %s already holds another run: %s. Use a new --out folder."
+                         % (out_dir, _describe_difference(old, now)))
+    peek(readable_recordings(videos, out_dir, say), videos, out_dir, say)
+
+
 def read_recordings(videos: Sequence[str], out_dir: str, settings: ScanSettings, jobs: int,
                     fresh: bool = False, say: Say = print) -> None:
     """Read the text of the recordings and say what comes next."""
     os.makedirs(out_dir, exist_ok=True)
     manifest = {"gamedecon": __version__, "videos": _video_entries(videos),
                 "settings": dataclasses.asdict(settings)}
+    check_settings(videos[0], settings)            # before the folder is marked with them
     check_manifest(out_dir, manifest, fresh, say)
-    named = [("v%d" % number, os.path.abspath(path)) for number, path in enumerate(videos, 1)]
+    readable = readable_recordings(videos, out_dir, say)
+    named = [("v%d" % number, path) for number, path in enumerate(readable, 1)]
     started = time.time()
     if scan_videos(named, out_dir, settings, jobs, say):
         update_manifest(out_dir, scan_seconds=round(time.time() - started, 1))

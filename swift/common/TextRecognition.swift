@@ -16,6 +16,14 @@ struct RecognitionSettings {
   let fast: Bool
 }
 
+/// The languages that the text recognition of this macOS knows. Vision itself ignores the others
+/// without a word and reads as if it had been asked for English.
+func knownLanguages(fast: Bool) throws -> [String] {
+  let request = VNRecognizeTextRequest()
+  request.recognitionLevel = fast ? .fast : .accurate
+  return try request.supportedRecognitionLanguages()
+}
+
 /// One recognised piece of text. The box is in fractions of the displayed frame with the origin
 /// at the top-left.
 struct RecognizedText {

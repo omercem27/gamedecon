@@ -13,6 +13,7 @@ from .model import Box, Frame, ScanData, VideoInfo
 
 OCR_NAME = "ocr.jsonl"
 RUN_NAME = "run.json"
+CONVERTED_FOLDER = "converted"
 
 # A mail address, also one that was read without its dot or with spaces in it. Accounts are named
 # by one. "by @studio" is none.
@@ -52,6 +53,15 @@ def recording_path(video: VideoInfo) -> str:
     return video.path
 
 
+def converted_recordings(out_dir: str) -> Dict[str, Dict[str, object]]:
+    """The MP4 files that were made because macOS cannot open the recording, by its name."""
+    path = os.path.join(out_dir, CONVERTED_FOLDER, "converted.json")
+    if not os.path.exists(path):
+        return {}
+    with open(path, encoding="utf-8") as handle:
+        return json.load(handle)
+
+
 def replaced_recordings(out_dir: str, videos: Sequence[VideoInfo]) -> List[VideoInfo]:
     """The recordings at whose place another file lies now: its pictures would be shown with the
     times and the text of the old one. The date alone may change, when a file is copied."""
@@ -61,6 +71,7 @@ def replaced_recordings(out_dir: str, videos: Sequence[VideoInfo]) -> List[Video
     except (OSError, ValueError):
         return []
     sizes = {entry["name"]: entry.get("size") for entry in entries}
+    sizes.update((name, entry["size"]) for name, entry in converted_recordings(out_dir).items())
     return [video for video in videos
             if sizes.get(video.name) is not None and os.path.exists(video.path)
             and os.path.getsize(video.path) != sizes[video.name]]

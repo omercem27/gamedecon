@@ -1,2 +1,2 @@
 """GameDecon: turn screen recordings of mobile games into a deconstruction workbook."""
-__version__ = "0.4.1"
+__version__ = "0.4.2"

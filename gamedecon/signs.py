@@ -46,7 +46,8 @@ BANNER = 0.12                # ads in a strip this high at the top or bottom are
 
 # Words before a level number in common interface languages. The label itself is learned,
 # whatever its words are; these only serve where nothing could be learned.
-LEVEL_WORDS = ("level", "lvl", "lv", "stage", "bolum", "seviye", "nivel", "niveau", "livello")
+LEVEL_WORDS = ("level", "lvl", "lv", "stage", "bolum", "seviye", "nivel", "niveau", "livello",
+               "stufe", "poziom")
 SHORT_LEVEL_WORDS = ("lvl", "lv")      # heroes, buildings and items have an "Lv. 3" as well
 
 Part = Tuple[int, int]                 # start and end in session ms
@@ -60,6 +61,19 @@ def fold(text: str) -> str:
     """Lower-case letters and digits only, without accents: how misread twins stay one text."""
     decomposed = unicodedata.normalize("NFKD", fold_cyrillic_lookalikes(text))
     return "".join(letter for letter in decomposed.lower() if letter.isalnum())
+
+
+def _folded_forms(word: str) -> Set[str]:
+    """What folding makes of a word: Cyrillic letters that look like Latin ones are replaced next
+    to a number, and other ones in capitals."""
+    once = {fold(form + number).rstrip("1") for form in (word, word.title(), word.upper())
+            for number in ("", " 1")}
+    return once | set(map(fold, once))           # some texts are folded a second time
+
+
+# The same words in other scripts.
+LEVEL_WORDS += tuple(sorted(set().union(*map(_folded_forms, (
+    "уровень", "рівень", "レベル", "ステージ", "레벨", "스테이지", "المستوى", "ด่าน")))))
 
 
 @functools.lru_cache(maxsize=200000)

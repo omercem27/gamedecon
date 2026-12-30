@@ -20,12 +20,16 @@ Other kinds, such as strategy, live matches against others or landscape games, h
 
 ## Requirements
 
-- A Mac with macOS 15+ and the Xcode command line tools (`xcode-select --install`)
+- A Mac with macOS 14+ and the Xcode command line tools (`xcode-select --install`)
 - Python 3.8+ (the one that comes with macOS is fine)
 - `python3 -m pip install --user openpyxl pillow` (Excel workbook, pictures)
 - A coding agent that can run commands and open pictures
 
-Nothing else: no ffmpeg, no separate text recognition.
+Nothing else. ffmpeg is only needed for recordings that macOS cannot open, such as MKV or WebM
+(`brew install ffmpeg`); GameDecon then converts them by itself.
+
+The game can be in any language that macOS reads: about 30, among them English, Turkish, Spanish,
+German, Russian, Arabic, Japanese, Korean and Chinese.
 
 ## Quick start
 

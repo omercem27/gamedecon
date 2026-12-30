@@ -44,6 +44,10 @@ func loadVideoSource(path: String) async throws -> VideoSource {
     guard let track = try await asset.loadTracks(withMediaType: .video).first else {
       throw ToolFailure(message: "\(path) has no video track, so there are no frames to read.", code: ExitCode.media)
     }
+    guard try await track.load(.isDecodable) else {
+      throw ToolFailure(message: "cannot open the video \(path): macOS does not know the way its pictures are stored.",
+                        code: ExitCode.media)
+    }
     let duration = try await asset.load(.duration)
     let (size, transform) = try await track.load(.naturalSize, .preferredTransform)
     let trackRange = try await track.load(.timeRange)

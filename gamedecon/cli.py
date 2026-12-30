@@ -2,7 +2,7 @@
 
 An agent answers, GameDecon measures, checks and writes (docs/ANSWERS.md):
 
-  read         read the text of the recordings
+  read         read the text of the recordings (--peek: one sheet first, to see the language)
   look         contact sheets of any stretch, with times; remembers what was looked at
                (--edges: the frames around every answered start, end and result)
   text         the text on screen, only where it changes; answered ads are left out
@@ -24,7 +24,7 @@ from .compare import compare
 from .data import ScanFileError
 from .deliver import DEFAULT_CLIP_SECONDS, deliver
 from .look import draw_boards, look
-from .reading import read_recordings
+from .reading import peek_recordings, read_recordings
 from .textline import text_changes
 from .tools import DEFAULT_JOBS, ScanSettings, ToolError, reading_lock
 from .track import track
@@ -66,7 +66,11 @@ def build_parser() -> argparse.ArgumentParser:
     read.add_argument("--fast-ocr", action="store_true",
                       help="faster, less accurate text recognition")
     read.add_argument("--lang", default="en-US",
-                      help="text languages, comma separated (default en-US)")
+                      help="languages of the game, the main one first, comma separated, for "
+                           "example ja-JP,en-US (default en-US)")
+    read.add_argument("--peek", action="store_true",
+                      help="read nothing yet: one sheet of pictures of the whole session, to see "
+                           "in which language the game writes")
     read.add_argument("--jobs", type=int, default=DEFAULT_JOBS,
                       help="text-reading processes at a time (default %d)" % DEFAULT_JOBS)
 
@@ -132,6 +136,10 @@ def answers_path(args: argparse.Namespace) -> str:
 
 
 def command_read(args: argparse.Namespace) -> int:
+    if args.peek:
+        with reading_lock(args.out):
+            peek_recordings(args.videos, args.out)
+        return 0
     settings = ScanSettings(fps=args.fps, width=args.width, lang=args.lang, fast=args.fast_ocr)
     with reading_lock(args.out):
         read_recordings(args.videos, args.out, settings, args.jobs, args.fresh)

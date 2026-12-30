@@ -72,16 +72,25 @@ and the places `check` asks about. More than that means that places are opened a
 ## 1. Read
 
 ```bash
+python3 -m gamedecon read RECORDING.mp4 [PART2.mp4 ...] --out OUT --peek
 python3 -m gamedecon read RECORDING.mp4 [PART2.mp4 ...] --out OUT
 ```
 
-Takes about a tenth of the recording's length; run it in the background when the recording is longer
-than 10 minutes, and only once at a time. If it was interrupted, the same command goes on where it
-stopped.
+The first command makes one sheet of the whole session in a few seconds. Open it to see **in which
+language the game writes**. English needs nothing more; for any other language add it to the second
+command, in front of English: `--lang ja-JP,en-US`. Without it Japanese, Korean, Chinese, Arabic and
+Thai come out as nonsense. When this macOS cannot read the language, the command lists the ones it
+can; then read without `--lang` (numbers are mostly still right) and say so in the report.
+
+The second one takes about a tenth of the recording's length; run it in the background when the
+recording is longer than 10 minutes, and only once at a time. If it was interrupted, the same command
+goes on where it stopped.
 
 - Several files of one session go into **one** command, in the order they were recorded: they become
   `v1`, `v2` ... Look at the file dates; if the order is unclear, ask the owner.
-- Game texts not in English: add for example `--lang tr-TR,en-US`.
+- A recording that macOS cannot open (MKV, WebM ...) becomes an MP4 in `OUT/converted/` by itself if
+  ffmpeg is installed. If it is not, give the owner the message and wait; install nothing yourself.
+- In a game that is not in English, search for its own words in the next steps, not for "level".
 - If Pillow or openpyxl is missing, give the owner the install line of the README and wait.
 
 ## 2. Overview: the whole recording once
