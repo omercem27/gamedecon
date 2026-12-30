@@ -14,7 +14,7 @@ recordings --read--> OUT/ocr.jsonl, run.json --look, text, track--> the agent --
 **Why.** Until version 0.3 there was a second way: a rules file per game drove code that interpreted
 every frame. Every new kind of game brought cases the code did not know, and a wrong result looked as
 sure as a right one. An agent with nothing but the text and the frames was right more often, for fewer
-tokens (the numbers are in the README), so that way was removed; the git history has it. What the agent
+tokens (371 of 374 answers against 356, for about half the tokens), so that way was removed; the git history has it. What the agent
 still got wrong were places it had not looked at closely, such as an ad between the last move and the
 win screen. Those can be found without knowing the game, and that is the job of `check`.
 
@@ -90,4 +90,5 @@ open linked clips it was not given access to, so `clips.html` links every clip a
   numbers of the workbook equal the truth.
 
 Not proved: sideways recordings are handled by the tools but are not part of `make check`, and
-LibreOffice was never tried. How accurate the agent is stands in the README.
+LibreOffice was never tried. How accurate the agent is was measured only on
+small tests, mostly on short puzzle games, with keys that Claude made or checked.

@@ -13,7 +13,7 @@ from gamedecon.check import check
 WORDS = ("Quokka", "zeppelin", "quokka77", "550199")
 SENTENCES = ("Quokka: the zeppelin lands today", "Quokka owes 40 to the zeppelin",
              "quokka77@post.example 40 code 550199 zeppelin", "quokka77@z.eu")
-RAW = ("ocr.jsonl", "frames.csv")      # not for sharing (README.md)
+RAW = ("ocr.jsonl", "frames.csv")      # these hold the text of the screen
 STATUS_BAR = (0.05, 0.005, 0.3, 0.02)
 
 SCRIPT = [(3, ["PLAY", "Coins 1500"]), (6, ["Level 1", "1:30", "x3", "Coins 1500"]),

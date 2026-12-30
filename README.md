@@ -70,37 +70,6 @@ Every entry has its time in the recording, so you can look it up.
 - Something wrong? Tell Claude Code which level or time. It looks again, corrects the answer and
   builds the workbook anew. Do not correct the workbook itself: the next build overwrites it.
 
-## What not to share
-
-Share `out/deconstruction.xlsx` and `SESSION_REPORT.md`; they hold what the agent wrote and small
-pictures of boosters and blockers. The clips, the pictures, `ocr.jsonl` and `frames.csv` in
-`my-games/<game>/out/` show or hold what was on the screen, phone notifications included: look
-through them before you pass any on. Turn on "Do not disturb" before you record.
-
-Recordings stay on your Mac; `recordings/` and `my-games/` are ignored by git. What the agent looks
-at, single pictures and read text, goes to Claude like anything else in a Claude Code session.
-
-## How accurate is it?
-
-An agent that answers was compared with the way GameDecon worked until version 0.3, where code
-followed a rules file per game (removed since). Two recordings (20 and 11 minutes, five games) that
-GameDecon had never been tuned on, twice each, with 187 questions about levels, ads, coins and times:
-
-| | Agent answers | Rules file (removed) |
-|---|---:|---:|
-| Right answers | **99%** (371 of 374) | 95% (356 of 374) |
-| Tokens per recording, average | **148,000** | 279,000 |
-
-The agent had only the text and the frames then. The finished version, with the checks for
-contradictions and unseen places, was given to ten fresh agents on five recordings (11 to 25
-minutes; three had never been used before): 1089 of 1096 answers agreed with the key at the first
-comparison. The other 7 were about where an ad begins or ends; the frames showed that the key was
-the one to correct. It costs more than the bare test above, about 210,000 to 360,000 tokens for such
-a recording, because it also covers boosters, all other screens, the checks and the report.
-
-These are small tests, mostly on short puzzle games. Claude also made or checked the keys on the
-frames; no independent person did.
-
 ## Speed
 
 Reading text is the slow part of any screen-scraping pipeline. The usual way is to write every frame
